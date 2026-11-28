@@ -88,9 +88,28 @@ static void console_field(const char *name, uint32_t value)
 
 // --- Commands --------------------------------------------------------------
 
+// Whether the far end is a program speaking km.* rather than a person at a
+// terminal. A program is not shown its own typing or this console's prompt:
+// a KMBox host reads nothing at all, so every echoed byte piles up unread,
+// and a MAKCU host takes each line it receives as the answer to a request.
+static bool console_host_mode(void)
+{
+    return kmcmd_mode() != KMCMD_MODE_OFF;
+}
+
 static void console_prompt(void)
 {
-    console_put("hurra> ");
+    switch (kmcmd_mode()) {
+        case KMCMD_MODE_MAKCU:
+            // MAKCU's own prompt, with the space its hosts strip a reply by.
+            console_put(">>> ");
+            break;
+        case KMCMD_MODE_KMBOX:
+            break;
+        default:
+            console_put("hurra> ");
+            break;
+    }
 }
 
 static bool console_equal(const char *a, const char *b)
@@ -380,7 +399,12 @@ static void console_dispatch(void)
         // whatever the first CONSOLE_LINE_MAX bytes happened to spell.
         console_put("line too long\r\n");
     } else if (s_length == 0u) {
-        // Bare Enter: just re-prompt.
+        // Bare Enter: just re-prompt -- a person's terminal. A program gets
+        // nothing for an empty line: a second prompt would run into the first.
+        if (console_host_mode()) {
+            s_overflowed = false;
+            return;
+        }
     } else if (console_equal(s_line, "help") || console_equal(s_line, "?")) {
         cmd_help();
     } else if (console_equal(s_line, "stats")) {
@@ -405,13 +429,18 @@ static void console_dispatch(void)
         // every line while the mode is off, which is the default.
         char reply[KMCMD_REPLY_MAX];
         if (kmcmd_line(s_line, reply, sizeof(reply)) == KMCMD_HANDLED) {
+            // kmcmd frames its own answer for the protocol in force: MAKCU's
+            // ends in its `>>>` prompt, which only wants its space; KMBox's is
+            // a bare line, or nothing. No prompt of ours follows either.
             if (reply[0] != '\0') {
                 console_put(reply);
-                console_put("\r\n");
+                console_put(kmcmd_mode() == KMCMD_MODE_MAKCU ? " " : "\r\n");
             }
-        } else {
-            console_put("unknown command; try help\r\n");
+            s_length = 0u;
+            s_overflowed = false;
+            return;
         }
+        console_put("unknown command; try help\r\n");
     }
 
     s_length = 0u;
@@ -441,14 +470,18 @@ void console_feed(const uint8_t *data, uint32_t length)
         }
 
         if (c == '\r' || c == '\n') {
-            console_put("\r\n");
+            if (!console_host_mode()) {
+                console_put("\r\n");
+            }
             console_dispatch();
             continue;
         }
         if (c == '\b' || c == 0x7F) {
             if (s_length > 0u) {
                 s_length--;
-                console_put("\b \b");
+                if (!console_host_mode()) {
+                    console_put("\b \b");
+                }
             }
             continue;
         }
@@ -463,12 +496,26 @@ void console_feed(const uint8_t *data, uint32_t length)
             continue;
         }
         s_line[s_length++] = c;
-        console_emit(&c, 1u);
+        if (!console_host_mode()) {
+            console_emit(&c, 1u);
+        }
     }
 }
 
 void console_greet(void)
 {
+    if (console_host_mode()) {
+        // A program opened the port: no banner for it to mistake for an
+        // answer, only the prompt its protocol has (none, for KMBox). The
+        // line ending in front of MAKCU's closes whatever prompt the host
+        // still holds from before it reopened the port: two prompts run
+        // together would be taken for the start of the next answer.
+        if (kmcmd_mode() == KMCMD_MODE_MAKCU) {
+            console_put("\r\n");
+        }
+        console_prompt();
+        return;
+    }
     console_put("\r\n");
     cmd_version();
     console_put("type help\r\n");

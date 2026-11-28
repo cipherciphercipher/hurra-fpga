@@ -666,6 +666,102 @@ static void test_no_provider_is_survivable(void)
     assert(captured("slots=0"));
 }
 
+// --- the console as a km.* device ------------------------------------------------
+//
+// With km input on, the far end is a program. What it receives has to be
+// exactly its protocol's bytes, so these compare the whole of the output.
+
+static void clear_capture(void)
+{
+    g_capture.length = 0u;
+    g_capture.text[0] = '\0';
+}
+
+static bool output_is(const char *expected)
+{
+    g_capture.text[g_capture.length] = '\0';
+    return strcmp(g_capture.text, expected) == 0;
+}
+
+static void enter_mode(const char *mode_command)
+{
+    setup_with_km();
+    feed(mode_command);
+    clear_capture();
+}
+
+// A MAKCU host takes every line it receives as the answer to a request, and
+// strips a leading `>>> ` -- with the space -- from each. So: no echo of what
+// it typed, no `hurra> `, and the prompt exactly as MAKCU writes it.
+static void test_makcu_mode_sends_only_the_reply_and_makcus_prompt(void)
+{
+    enter_mode("kmmode makcu\r");
+    feed("km.move(10,0)\r\n");
+    assert(output_is("km.move(10,0)\r\n>>> "));
+
+    clear_capture();
+    feed("km.moveto(1,2)\r\n");
+    assert(output_is("km.moveto(!noabsolute)\r\n>>> "));
+
+    // Silenced acknowledgements are silence: not even a prompt.
+    clear_capture();
+    feed("km.echo(0)\r\n");
+    feed("km.move(1,1)\r\n");
+    assert(output_is(""));
+    feed("km.echo(1)\r\n");
+    assert(output_is("km.echo(1)\r\n>>> "));
+
+    // A built-in still answers, and is followed by the same prompt.
+    clear_capture();
+    feed("version\r\n");
+    assert(output_is("hurra-adapter mcxn947 step5 (cpu0: link + console; cpu1: idle)\r\n>>> "));
+    clear_capture();
+    feed("nonsense\r\n");
+    assert(output_is("unknown command; try help\r\n>>> "));
+
+    // An empty line is not answered: a second prompt would run into the first.
+    clear_capture();
+    feed("\r\n\r\n\n");
+    assert(output_is(""));
+}
+
+// A KMBox host writes and never reads. Nothing may come back for a command
+// that worked; a refusal is one bare line.
+static void test_kmbox_mode_is_silent_but_for_refusals(void)
+{
+    enter_mode("kmmode kmbox\r");
+    feed("km.move(10,0)\r\n");
+    feed("km.move(-3,4)\r");
+    assert(output_is(""));
+    feed("km.moveto(1,2)\r\n");
+    assert(output_is("km.moveto(!noabsolute)\r\n"));
+}
+
+// Leaving the mode is typed blind and answered in the open.
+static void test_leaving_km_mode_restores_the_terminal(void)
+{
+    enter_mode("kmmode makcu\r");
+    feed("kmmode off\r");
+    assert(output_is("kmmode off\r\nhurra> "));
+    clear_capture();
+    feed("x\b");
+    assert(output_is("x\b \b"));
+}
+
+// A program that opens the port is not sent a banner to mistake for an answer.
+// A MAKCU host gets its prompt, behind a line ending: a host that reopens the
+// port may still hold the prompt from before, and `>>> >>> ` in front of the
+// next answer would leave one `>>> ` on it.
+static void test_greeting_depends_on_who_is_listening(void)
+{
+    enter_mode("kmmode makcu\r");
+    console_greet();
+    assert(output_is("\r\n>>> "));
+    enter_mode("kmmode kmbox\r");
+    console_greet();
+    assert(output_is(""));
+}
+
 int main(void)
 {
     test_format_u32();
@@ -694,6 +790,10 @@ int main(void)
     test_km_input_does_not_shadow_builtins();
     test_km_reply_is_emitted();
     test_stats_reports_km_counters();
+    test_makcu_mode_sends_only_the_reply_and_makcus_prompt();
+    test_kmbox_mode_is_silent_but_for_refusals();
+    test_leaving_km_mode_restores_the_terminal();
+    test_greeting_depends_on_who_is_listening();
     test_no_provider_is_survivable();
 
     printf("console_test: all cases passed\n");
