@@ -270,7 +270,8 @@ make firmware-test             # CH32H417 host tests; a C compiler only
 ```
 
 The MCU link's wire format lives in `protocol/report_injection_wire.json`. Edit the JSON and run
-`tools/generate_report_injection_wire.py` (it needs `ruff` on `PATH`), which rewrites
+`tools/generate_report_injection_wire.py` with the interpreter that has the `dev` extra (it
+formats its output with that environment's `ruff`), which rewrites
 `src/hurra_cynthion/injection_wire.py` and both firmware `injection_wire.h` headers. Never edit
 those by hand; `tests/test_injection_wire.py` fails when they drift.
 

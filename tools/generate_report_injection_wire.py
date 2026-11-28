@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -523,12 +525,47 @@ def render_c(path: Path) -> str:
     return "\n".join(lines)
 
 
+CRLF = b"\r\n"
+
+
+def format_python(source: str) -> str:
+    """Return ``source`` as ``ruff format`` would leave it, without touching the tree.
+
+    ruff runs as a module of this interpreter, so it is found in a virtualenv
+    that was never activated (``.venv/Scripts/python tools/...`` on Windows); a
+    ``ruff`` on ``PATH`` is the fallback. The source goes through stdin, under
+    the target's name so the project's own settings apply.
+    """
+    ruff = [sys.executable, "-m", "ruff"] if importlib.util.find_spec("ruff") else ["ruff"]
+    formatted = subprocess.run(
+        [*ruff, "format", "--stdin-filename", str(PYTHON_PATH), "-"],
+        input=source.encode(),
+        capture_output=True,
+        check=True,
+        cwd=ROOT,
+    ).stdout
+    return formatted.replace(CRLF, b"\n").decode()
+
+
+def write_generated(path: Path, text: str) -> None:
+    """Write one generated file, keeping the line endings its checkout has.
+
+    Git may have checked the tree out with CRLF (``core.autocrlf`` on Windows).
+    Writing the platform default instead would show every line as changed in
+    one of the two cases.
+    """
+    crlf = path.exists() and CRLF in path.read_bytes()
+    path.write_text(text, newline="\r\n" if crlf else "\n")
+
+
 def main() -> None:
-    PYTHON_PATH.write_text(render_python(SCHEMA_PATH))
+    # Render and format everything before writing anything: a missing or
+    # failing formatter must leave all three tracked files as they were.
+    python_source = format_python(render_python(SCHEMA_PATH))
     header = render_c(SCHEMA_PATH)
+    write_generated(PYTHON_PATH, python_source)
     for path in C_HEADER_PATHS:
-        path.write_text(header)
-    subprocess.run(["ruff", "format", str(PYTHON_PATH)], check=True)
+        write_generated(path, header)
 
 
 if __name__ == "__main__":

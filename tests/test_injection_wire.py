@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -572,3 +573,50 @@ def test_second_generation_does_not_change_outputs():
         text=True,
     )
     assert {path: path.read_bytes() for path in generated} == before
+
+
+GENERATOR_INPUTS = (
+    Path("tools/generate_report_injection_wire.py"),
+    Path("protocol/report_injection_wire.json"),
+    Path("pyproject.toml"),
+)
+
+
+def _private_contract_tree(root: Path, newline: bytes) -> dict[Path, bytes]:
+    """Copy what the generator reads and writes under ``root``, in one line ending throughout."""
+    generated = (Path("src/hurra_cynthion/injection_wire.py"), *C_HEADERS)
+    for path in (*GENERATOR_INPUTS, *generated):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", newline))
+    return {path: (root / path).read_bytes() for path in generated}
+
+
+def _generate_in(root: Path, **environment: str) -> None:
+    subprocess.run(
+        [sys.executable, str(root / GENERATOR_INPUTS[0])],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **environment},
+    )
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_generation_keeps_the_line_endings_of_the_checkout(tmp_path, newline):
+    # Git checks the tree out with either ending; regenerating must not turn
+    # every line of the three tracked outputs into a change on one platform.
+    before = _private_contract_tree(tmp_path, newline)
+    _generate_in(tmp_path)
+    assert {path: (tmp_path / path).read_bytes() for path in before} == before
+
+
+def test_generation_needs_no_ruff_on_path(tmp_path):
+    # A virtualenv that was never activated: this interpreter has ruff as a
+    # module and PATH has no `ruff`. The formatter must still run, and nothing
+    # may be written before it has.
+    before = _private_contract_tree(tmp_path, b"\n")
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    _generate_in(tmp_path, PATH=str(empty))
+    assert {path: (tmp_path / path).read_bytes() for path in before} == before
