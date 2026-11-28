@@ -1289,6 +1289,57 @@ static void test_locks_and_a_new_session_are_not_paced(void)
     assert(g_mask_count == 2u);  // the first command of the new session: at once
 }
 
+// --- what the MAKCU Python client sends -----------------------------------------
+//
+// makcu 2.3.1 (PyPI), read from its source, not its documentation: the two
+// disagree about replies. It writes most commands and reads nothing. For the
+// few it wants an answer to it appends `#<id>`, then takes the FIRST line that
+// comes back -- minus a leading `>>> `, and unless that line is exactly the
+// command it sent -- and keeps what precedes the first '#'. Lock queries it
+// compares with "0" and "1".
+
+// What that client would make of `reply` to `command`: the model above, in
+// this file's own words. Empty when it would still be waiting.
+static void client_reads(const char *command, const char *reply, char *out, size_t out_size)
+{
+    out[0] = '\0';
+    const char *line = reply;
+    while (*line != '\0') {
+        const char *end = strstr(line, "\r\n");
+        size_t length = (end != NULL) ? (size_t)(end - line) : strlen(line);
+        const char *text = line;
+        if (length >= 4u && strncmp(text, ">>> ", 4u) == 0) {
+            text += 4;
+            length -= 4u;
+        }
+        while (length != 0u && text[length - 1u] == ' ') {
+            length--;
+        }
+        const bool echo = strlen(command) == length && strncmp(text, command, length) == 0;
+        if (end != NULL && length != 0u && !echo) {
+            size_t n = 0u;
+            while (n < length && text[n] != '#' && n + 1u < out_size) {
+                out[n] = text[n];
+                n++;
+            }
+            out[n] = '\0';
+            return;
+        }
+        if (end == NULL) {
+            return;
+        }
+        line = end + 2;
+    }
+}
+
+static const char *client_asks(const char *command, const char *tagged)
+{
+    static char answer[KMCMD_REPLY_MAX];
+    assert(line(tagged) == KMCMD_HANDLED);
+    client_reads(command, g_reply, answer, sizeof(answer));
+    return answer;
+}
+
 // The client's names for MOUSE4 and MOUSE5 are ms1 and ms2.
 static void test_the_clients_side_button_names_are_accepted(void)
 {
@@ -1302,6 +1353,85 @@ static void test_the_clients_side_button_names_are_accepted(void)
     assert(g_mask_writes[2] == KMCMD_BUTTON_SIDE2);
     assert(line("km.ms1()") == KMCMD_HANDLED);
     assert(strcmp(g_reply, "km.ms1(0)\r\n>>>") == 0);
+}
+
+// A tagged getter answers with the value alone and hands the tag back, so the
+// client's lock queries get the "0" and "1" they compare against.
+static void test_a_tagged_getter_answers_with_the_value(void)
+{
+    setup();
+    assert(line("km.lock_ml()#7") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "0#7\r\n>>>") == 0);
+    assert(line("km.lock_ml(1)") == KMCMD_HANDLED);
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
+    assert(strcmp(client_asks("km.lock_ml()", "km.lock_ml()#8"), "1") == 0);
+    assert(strcmp(client_asks("km.lock_mr()", "km.lock_mr()#9"), "0") == 0);
+    assert(strcmp(client_asks("km.lock_mx()", "km.lock_mx()#10000"), "1") == 0);
+    assert(strcmp(client_asks("km.lock_my()", "km.lock_my()#0"), "0") == 0);
+    assert(strcmp(client_asks("km.lock_ms1()", "km.lock_ms1()#16"), "0") == 0);
+    assert(strcmp(client_asks("km.buttons()", "km.buttons()#2"), "0") == 0);
+
+    // Untagged, a person's question still gets the whole sentence.
+    assert(line("km.lock_ml()") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.lock_ml(1)\r\n>>>") == 0);
+}
+
+// Everything else that is tagged is answered as it always was, tag behind it,
+// and answered even with acknowledgements switched off: its sender waits.
+static void test_a_tagged_request_is_always_answered_and_keeps_its_tag(void)
+{
+    setup();
+    assert(strcmp(client_asks("km.version()", "km.version()#42"),
+                  "km.version(hurra-mcxn947 kmcmd 1)") == 0);
+    assert(strcmp(g_reply, "km.version(hurra-mcxn947 kmcmd 1)#42\r\n>>>") == 0);
+
+    assert(line("km.left(1)#3") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(1)#3\r\n>>>") == 0);
+    assert(g_mask_count == 1u);
+    assert(line("km.moveto(5,5)#4") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.moveto(!noabsolute)#4\r\n>>>") == 0);
+    assert(line("km.move(1)#5") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.move(!badargs)#5\r\n>>>") == 0);
+    assert(line("km.nonsense()#6") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.nonsense(!unknown)#6\r\n>>>") == 0);
+
+    assert(line("km.echo(0)") == KMCMD_HANDLED);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "") == 0);  // silenced, as asked
+    assert(line("km.left(1)#7") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(1)#7\r\n>>>") == 0);
+    assert(strcmp(client_asks("km.lock_ml()", "km.lock_ml()#8"), "0") == 0);
+    assert(line("km.echo()#9") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.echo(0)#9\r\n>>>") == 0);
+
+    // A KMBox host never reads, tag or no tag.
+    setup();
+    kmcmd_set_mode(KMCMD_MODE_KMBOX);
+    assert(line("km.lock_ml()#1") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "") == 0);
+}
+
+// Only `#` and one to ten digits at the end of the line is a tag. Anything
+// else behind the parenthesis is ignored, as it always has been.
+static void test_what_is_not_a_tag_is_not_taken_for_one(void)
+{
+    setup();
+    static const char *const untagged[] = {
+        "km.left()#",            // no digits
+        "km.left()#12x",         // not all digits
+        "km.left()#12345678901", // eleven digits
+        "km.left() # 3",         // the digits must follow the '#'
+        "km.left()junk",
+    };
+    for (uint32_t i = 0u; i < sizeof(untagged) / sizeof(untagged[0]); ++i) {
+        assert(line(untagged[i]) == KMCMD_HANDLED);
+        assert(strcmp(g_reply, "km.left(0)\r\n>>>") == 0);
+    }
+    assert(line("km.left() #1234567890  ") == KMCMD_HANDLED);  // blanks around it are fine
+    assert(strcmp(g_reply, "0#1234567890\r\n>>>") == 0);
+    // One line's tag does not linger into the next.
+    assert(line("km.left()") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(0)\r\n>>>") == 0);
 }
 
 // The client turns button monitoring on when it connects and off when it
@@ -2134,6 +2264,9 @@ int main(void)
     test_a_repeating_click_is_superseded_and_dropped_with_the_link();
     test_click_rejects_an_unknown_button();
     test_the_clients_side_button_names_are_accepted();
+    test_a_tagged_getter_answers_with_the_value();
+    test_a_tagged_request_is_always_answered_and_keeps_its_tag();
+    test_what_is_not_a_tag_is_not_taken_for_one();
     test_the_button_stream_is_refused_and_switching_it_off_is_not();
     test_every_refusal_is_one_stable_token();
     test_a_release_right_behind_its_press_waits_and_goes_out();

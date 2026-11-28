@@ -55,6 +55,15 @@ static bool s_abs_hold_pending;
 // namespace the host used.
 static const char *s_prefix = "km.";
 
+// The `#ID` a host put after the closing parenthesis of the line being
+// handled, digits and all, or empty. The MAKCU Python client tags a request
+// it means to read the answer to (`km.lock_ml()#7`), takes the first line that
+// comes back, and keeps what precedes a '#'. So a tagged request is answered
+// whatever the echo setting, a tagged getter with the value alone, and the tag
+// is handed back behind the answer.
+#define TAG_MAX 12u  // '#', ten digits, NUL
+static char s_tag[TAG_MAX];
+
 // --- Pending work, in the order it was asked for ---------------------------------
 //
 // A host sends `left(1)`, `move(...)`, `left(0)` and means a drag: the press,
@@ -553,6 +562,42 @@ static bool parse_args(const char *text, int32_t *args, uint32_t *count)
     }
 }
 
+// The `#ID` behind the closing parenthesis, into s_tag: a '#', one to ten
+// digits, and nothing after but blanks. Anything else there is not a tag, and
+// is ignored as it always was.
+static void find_tag(const char *text)
+{
+    uint32_t i = 0u;
+    s_tag[0] = '\0';
+    while (text[i] != '\0' && text[i] != ')') {
+        i++;
+    }
+    if (text[i] != ')') {
+        return;
+    }
+    i++;
+    while (is_space(text[i])) {
+        i++;
+    }
+    if (text[i] != '#') {
+        return;
+    }
+    uint32_t n = 0u;
+    char tag[TAG_MAX];
+    tag[n++] = text[i++];
+    while (is_digit(text[i]) && n + 1u < TAG_MAX) {
+        tag[n++] = text[i++];
+    }
+    while (is_space(text[i])) {
+        i++;
+    }
+    if (n < 2u || text[i] != '\0') {
+        return;
+    }
+    tag[n] = '\0';
+    memcpy(s_tag, tag, n + 1u);
+}
+
 // --- the sink ---------------------------------------------------------------
 
 static bool sink_ready(void)
@@ -809,11 +854,20 @@ static void note_accepted(void)
     s_accepted++;
 }
 
+// The end of every MAKCU-mode answer: the request's tag if it had one, then
+// CR LF and the prompt.
+static void emit_end(reply_t *reply)
+{
+    reply_put(reply, s_tag);
+    reply_put(reply, "\r\n>>>");
+}
+
 static void emit_ack(reply_t *reply, const char *name, const int32_t *args, uint32_t count)
 {
-    if (s_mode != KMCMD_MODE_MAKCU || s_echo_off) {
+    if (s_mode != KMCMD_MODE_MAKCU || (s_echo_off && s_tag[0] == '\0')) {
         // KMBox hosts are fire-and-forget and never drain a reply; MAKCU's
-        // echo(0) asks for the same silence explicitly.
+        // echo(0) asks for the same silence explicitly -- except from a
+        // request that carried a tag, whose sender is waiting for a line.
         return;
     }
     reply_put(reply, s_prefix);
@@ -825,17 +879,31 @@ static void emit_ack(reply_t *reply, const char *name, const int32_t *args, uint
         }
         reply_i32(reply, args[i]);
     }
-    reply_put(reply, ")\r\n>>>");
+    reply_put(reply, ")");
+    emit_end(reply);
 }
 
-// A bare getter's answer. The caller has already checked the mode and echo.
+// A bare getter's answer: `km.name(value)` to a person, and to a request that
+// carried a tag the value by itself, which is what its sender compares.
 static void emit_value(reply_t *reply, const char *name, int32_t value)
 {
+    if (s_mode != KMCMD_MODE_MAKCU) {
+        return;  // KMBox hosts never read
+    }
+    if (s_tag[0] != '\0') {
+        reply_i32(reply, value);
+        emit_end(reply);
+        return;
+    }
+    if (s_echo_off) {
+        return;
+    }
     reply_put(reply, s_prefix);
     reply_put(reply, name);
     reply_put(reply, "(");
     reply_i32(reply, value);
-    reply_put(reply, ")\r\n>>>");
+    reply_put(reply, ")");
+    emit_end(reply);
 }
 
 // Audible in every mode. Silence is only a correct answer for something that
@@ -849,7 +917,7 @@ static void emit_refusal(reply_t *reply, const char *name, const char *reason)
     reply_put(reply, reason);
     reply_put(reply, ")");
     if (s_mode == KMCMD_MODE_MAKCU) {
-        reply_put(reply, "\r\n>>>");
+        emit_end(reply);
     }
 }
 
@@ -920,9 +988,7 @@ static void handle_scroll(reply_t *reply, const char *name, const int32_t *args,
         // A bare getter. MAKCU's pan()/tilt() query a pending value; ours is
         // the budget still waiting to be spent.
         note_accepted();
-        if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
-            emit_value(reply, name, pending_scroll(is_pan));
-        }
+        emit_value(reply, name, pending_scroll(is_pan));
         return;
     }
     const char *blocked = sink_blocked(s_ops.relative != NULL, false);
@@ -951,9 +1017,7 @@ static void handle_button(reply_t *reply, const char *name, uint32_t bit, const 
         // Bare getter. MAKCU answers with a lock indicator; we answer with what
         // we actually know, which is our own injected state, and emit nothing.
         note_accepted();
-        if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
-            emit_value(reply, name, ((s_buttons & bit) != 0u) ? 1 : 0);
-        }
+        emit_value(reply, name, ((s_buttons & bit) != 0u) ? 1 : 0);
         return;
     }
 
@@ -1161,9 +1225,7 @@ static void handle_lock_button(reply_t *reply, const char *name, uint32_t bit, c
 {
     if (count < 1u) {
         note_accepted();
-        if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
-            emit_value(reply, name, ((s_physical & bit) != 0u) ? 1 : 0);
-        }
+        emit_value(reply, name, ((s_physical & bit) != 0u) ? 1 : 0);
         return;
     }
     if (args[0] != 0 && args[0] != 1) {
@@ -1208,9 +1270,7 @@ static void handle_lock_axis(reply_t *reply, const char *name, uint8_t bits, con
 {
     if (count < 1u) {
         note_accepted();
-        if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
-            emit_value(reply, name, ((s_axis_locks & bits) == bits) ? 1 : 0);
-        }
+        emit_value(reply, name, ((s_axis_locks & bits) == bits) ? 1 : 0);
         return;
     }
     if (args[0] != 0 && args[0] != 1) {
@@ -1282,10 +1342,8 @@ static void handle_pad_axis(reply_t *reply, const char *name, uint32_t channel,
 {
     if (count < 1u) {
         note_accepted();
-        if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
-            emit_value(reply, name,
-                       ((s_abs_mask & (1u << channel)) != 0u) ? s_abs_values[channel] : 0);
-        }
+        emit_value(reply, name,
+                   ((s_abs_mask & (1u << channel)) != 0u) ? s_abs_values[channel] : 0);
         return;
     }
     if (args[0] < -32768 || args[0] > 32767) {
@@ -1312,11 +1370,9 @@ static void handle_pad_hat(reply_t *reply, const char *name, const int32_t *args
 {
     if (count < 1u) {
         note_accepted();
-        if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
-            emit_value(reply, name,
-                       ((s_abs_mask & (1u << KMCMD_PAD_HAT)) != 0u) ? s_abs_values[KMCMD_PAD_HAT]
-                                                                    : KMCMD_PAD_HAT_NULL);
-        }
+        emit_value(reply, name,
+                   ((s_abs_mask & (1u << KMCMD_PAD_HAT)) != 0u) ? s_abs_values[KMCMD_PAD_HAT]
+                                                                : KMCMD_PAD_HAT_NULL);
         return;
     }
     if (args[0] < 0 || args[0] > KMCMD_PAD_HAT_NULL) {
@@ -1437,6 +1493,7 @@ kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size)
         return KMCMD_NOT_MINE;
     }
     s_prefix = (ns == NS_PAD) ? "pad." : "km.";
+    find_tag(&line[args_at]);
 
     const classified_t command = (ns == NS_PAD) ? classify_pad(name) : classify(name);
     if (command.kind == CMD_UNKNOWN) {
@@ -1519,7 +1576,7 @@ kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size)
             note_accepted();
             reply_put(&out, "km.version(hurra-mcxn947 kmcmd 1)");
             if (s_mode == KMCMD_MODE_MAKCU) {
-                reply_put(&out, "\r\n>>>");
+                emit_end(&out);
             }
             break;
         case CMD_ECHO:
@@ -1530,10 +1587,11 @@ kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size)
             // Reported before the new setting takes hold for an enable, and
             // suppressed by it for a disable -- which is what a host toggling
             // echo off expects to see (nothing).
-            if (!s_echo_off && s_mode == KMCMD_MODE_MAKCU) {
+            if (s_mode == KMCMD_MODE_MAKCU && (!s_echo_off || s_tag[0] != '\0')) {
                 reply_put(&out, "km.echo(");
-                reply_i32(&out, 1);
-                reply_put(&out, ")\r\n>>>");
+                reply_i32(&out, s_echo_off ? 0 : 1);
+                reply_put(&out, ")");
+                emit_end(&out);
             }
             break;
         default:

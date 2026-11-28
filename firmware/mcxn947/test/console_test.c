@@ -725,6 +725,41 @@ static void test_makcu_mode_sends_only_the_reply_and_makcus_prompt(void)
     assert(output_is(""));
 }
 
+// The whole of what the MAKCU Python client receives when it asks about a
+// lock: one line with the value, and the prompt. Nothing before the value --
+// no echo, no `hurra> ` left over from the line before -- because the client
+// takes the first line it gets.
+static void test_a_tagged_query_gets_one_line_and_the_prompt(void)
+{
+    enter_mode("kmmode makcu\r");
+    feed("km.lock_ml()#7\r\n");
+    assert(output_is("0#7\r\n>>> "));
+    clear_capture();
+    feed("km.version()#8\r\n");
+    assert(output_is("km.version(hurra-mcxn947 kmcmd 1)#8\r\n>>> "));
+}
+
+// An answer repeats its command, so the longest answer belongs to the longest
+// line the console takes: the namespace spelled out, the arguments, the tag.
+// It has to arrive whole. An answer cut short of its line ending would be
+// joined to the next one by the host that reads it.
+static void test_the_longest_line_is_answered_whole(void)
+{
+    enter_mode("kmmode makcu\r");
+    static const char longest[] = ".move(-2147483647,-2147483647,1,-2147483647,-214748)#1234567890";
+    assert(strlen(longest) == CONSOLE_LINE_MAX);
+    feed(longest);
+    feed("\r\n");
+    assert(output_is("km.move(-2147483647,-2147483647,1,-2147483647,-214748)#1234567890\r\n>>> "));
+    assert(g_capture.length < KMCMD_REPLY_MAX);
+
+    // One character more is not a command at all, and says so on one line.
+    clear_capture();
+    feed(longest);
+    feed("0\r\n");
+    assert(output_is("line too long\r\n>>> "));
+}
+
 // A KMBox host writes and never reads. Nothing may come back for a command
 // that worked; a refusal is one bare line.
 static void test_kmbox_mode_is_silent_but_for_refusals(void)
@@ -863,6 +898,8 @@ int main(void)
     test_km_reply_is_emitted();
     test_stats_reports_km_counters();
     test_makcu_mode_sends_only_the_reply_and_makcus_prompt();
+    test_a_tagged_query_gets_one_line_and_the_prompt();
+    test_the_longest_line_is_answered_whole();
     test_kmbox_mode_is_silent_but_for_refusals();
     test_leaving_km_mode_restores_the_terminal();
     test_the_makcu_clients_opening_bytes_are_swallowed();
