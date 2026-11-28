@@ -958,8 +958,16 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
         if (abs32(args[1]) > widest) {
             widest = abs32(args[1]);
         }
-        const int32_t per_segment = (widest + segments - 1) / segments;
-        if (per_segment >= 1 && per_segment < cap) {
+        // Rounded DOWN, so that the steps are at least as many as asked for:
+        // rounded up, ten counts in six segments were two a step and five
+        // steps. (Rounding up as `widest + segments - 1` also overflowed for
+        // the widest moves there are.) A move shorter than its segment count
+        // takes one count a step; there is nothing smaller to send.
+        int32_t per_segment = widest / segments;
+        if (per_segment < 1) {
+            per_segment = 1;
+        }
+        if (per_segment < cap) {
             cap = per_segment;
         }
     }

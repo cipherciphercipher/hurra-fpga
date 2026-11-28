@@ -563,6 +563,42 @@ static void test_segments_subdivide(void)
     assert(total_dx() == 40);
 }
 
+// The segment count is a minimum whatever the distance divides into. Ten
+// counts in six segments used to be two counts a step, and five steps.
+static void test_a_segment_count_is_a_minimum(void)
+{
+    static const struct {
+        const char *line;
+        uint32_t fewest;
+        int32_t dx;
+    } cases[] = {
+        {"km.move(10,0,6)", 6u, 10},
+        {"km.move(100,0,8)", 8u, 100},
+        {"km.move(-7,0,3)", 3u, -7},
+        {"km.move(500,0,250)", 250u, 500},
+        {"km.move(3,0,8)", 3u, 3},  // shorter than its count: a count a step
+    };
+    for (uint32_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        setup();
+        assert(line(cases[i].line) == KMCMD_HANDLED);
+        drain();
+        assert(g_step_count >= cases[i].fewest);
+        assert(total_dx() == cases[i].dx);
+    }
+}
+
+// The widest move there is, in segments: the step size is worked out without
+// adding to a distance that is already INT32_MAX. (Built with a compiler that
+// traps signed overflow, this test stopped there.)
+static void test_the_widest_move_in_segments_does_not_overflow(void)
+{
+    setup();
+    assert(line("km.move(2147483647,-2147483647,512)") == KMCMD_HANDLED);
+    assert(replied("km.move(2147483647,-2147483647,512)"));
+    assert(kmcmd_step());
+    assert(g_steps[0].dx == KMCMD_STEP_MAX && g_steps[0].dy == -KMCMD_STEP_MAX);
+}
+
 // Bezier control points are accepted (a real MAKCU host sends them) but the
 // path is not curved: we have no cursor position to curve around, and the
 // contract has no way to express one. Accepting the arguments and walking a
@@ -2241,6 +2277,8 @@ int main(void)
     test_step_emits_at_most_one_relative_per_call();
     test_small_move_is_one_step();
     test_segments_subdivide();
+    test_a_segment_count_is_a_minimum();
+    test_the_widest_move_in_segments_does_not_overflow();
     test_bezier_arguments_are_accepted_as_a_straight_line();
     test_absolute_move_is_refused();
 
