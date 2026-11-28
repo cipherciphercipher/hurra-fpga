@@ -11,6 +11,7 @@ from .control import USBControlTransferEngine
 from .control_relay import ControlRelay
 from .descriptors import MAX_ENDPOINT_NUMBER, MAX_ENDPOINTS, DescriptorStore
 from .enumerator import BoundedMouseEnumerator
+from .opportunity import ReportOpportunityTracker
 from .out_writer import InterruptOutWriter
 from .poller import InterruptInPoller
 from .scheduler import FrameScheduler
@@ -308,6 +309,16 @@ class BoundedMouseHost(Elaboratable):
         self.polls_issued = Signal(32)
         self.poll_naks = Signal(32)
 
+        #: Which endpoints stand NAKed since their last poll -- the intervals
+        #: the device had no report for -- and the pulse that says one just
+        #: opened; see ``ReportOpportunityTracker``. The injection engine
+        #: reports back the ones it fills.
+        self.opportunity = ReportOpportunityTracker()
+        self.report_opportunities = self.opportunity.opportunities
+        self.report_opportunity_opened = self.opportunity.opened
+        self.stationary_taken = Signal()
+        self.stationary_taken_endpoint = Signal(4)
+
         # Merged interface-tagged report stream.
         self.report_valid = Signal()
         self.report_ready = Signal()
@@ -595,12 +606,23 @@ class BoundedMouseHost(Elaboratable):
             m.d.usb += self.host_disconnect_seen.eq(1)
 
         poll_done = self.transaction.done & poll_in_flight
+        poll_nak = poll_done & (self.transaction.status == TransactionStatus.NAK.value)
         m.d.usb += [
             self.polls_issued.eq(self.polls_issued + poll_start),
-            self.poll_naks.eq(
-                self.poll_naks
-                + (poll_done & (self.transaction.status == TransactionStatus.NAK.value))
-            ),
+            self.poll_naks.eq(self.poll_naks + poll_nak),
+        ]
+
+        # The same three events, per endpoint number. A control transfer the
+        # relay forwards is counted above as a poll and lands here on endpoint
+        # 0, which no report layout can name.
+        m.submodules.opportunity = opportunity = self.opportunity
+        m.d.comb += [
+            opportunity.enable.eq(enumerator.ready & enumerator.connected),
+            opportunity.poll_start.eq(poll_start),
+            opportunity.poll_endpoint.eq(self.transaction.endpoint),
+            opportunity.poll_nak.eq(poll_nak),
+            opportunity.taken.eq(self.stationary_taken),
+            opportunity.taken_endpoint.eq(self.stationary_taken_endpoint),
         ]
 
         with m.If(~enumerator.connected):

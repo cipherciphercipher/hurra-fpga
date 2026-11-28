@@ -144,6 +144,22 @@ class ReportInjectionEngine(Elaboratable):
         #: are never queried against the map, and get no stationary reports.
         self.boot_protocol = Signal(MAX_ENDPOINT_NUMBER + 1)
 
+        #: Bit n: endpoint number n has a report opportunity the device left
+        #: unused -- its last poll was NAKed and nothing has gone out since
+        #: (``ReportOpportunityTracker``). A stationary report is emitted only
+        #: into one, so the clone never offers the PC more than one report per
+        #: poll interval, the device's own or ours. A command for an endpoint
+        #: with none is committed all the same, at once and with nothing on
+        #: the wire: its effect waits in the layout's record and goes out with
+        #: the next report. All ones when undriven: every scan may emit.
+        self.stationary_endpoints = Signal(
+            MAX_ENDPOINT_NUMBER + 1, init=(1 << (MAX_ENDPOINT_NUMBER + 1)) - 1
+        )
+        #: One cycle as a stationary report for ``stationary_taken_endpoint``
+        #: is started: that endpoint's opportunity is spent.
+        self.stationary_taken = Signal()
+        self.stationary_taken_endpoint = Signal(4)
+
         # Decoded relative command.
         self.relative_valid = Signal()
         self.relative_ready = Signal()
@@ -298,12 +314,17 @@ class ReportInjectionEngine(Elaboratable):
         state_buttons_live = Signal(layout_count, name="state_buttons_live")
         state_masks_live = Signal(layout_count, name="state_masks_live")
         state_absolute_live = Signal(layout_count, name="state_absolute_live")
+        # Bit n: layout n's record holds something no report has shown the PC
+        # yet, because the transaction that put it there had no opportunity to
+        # emit one. The next opportunity on its endpoint is taken to show it.
+        state_unreported = Signal(layout_count, name="state_unreported")
         selected_state = Signal(range(layout_count))
         selected_state_available = Signal()
         stationary_prefetch_index = Signal(range(layout_count))
         stationary_scan_index = Signal(range(layout_count))
         stationary_decision_valid = Signal()
         stationary_decision_pending = Signal()
+        stationary_decision_silent = Signal()
         stationary_decision_last = Signal()
         stationary_decision_index = Signal(range(layout_count))
         stationary_decision_interface = Signal(8)
@@ -317,6 +338,8 @@ class ReportInjectionEngine(Elaboratable):
         stationary_predicate_mask_q = Signal()
         stationary_predicate_click_q = Signal()
         stationary_predicate_absolute_q = Signal()
+        stationary_predicate_unreported_q = Signal()
+        stationary_predicate_due_q = Signal()
         stationary_predicate_last_q = Signal()
         stationary_predicate_index_q = Signal(range(layout_count))
         stationary_predicate_interface_q = Signal(8)
@@ -518,7 +541,20 @@ class ReportInjectionEngine(Elaboratable):
         # through the final-byte handshake like any other, with output_valid
         # held low so nothing reaches the relay. Registered in STATIONARY_SCAN
         # from the store's plain active_native_only register.
+        #
+        # The same mechanism serves an ordinary layout whose endpoint has no
+        # report opportunity when a command arrives: the command is committed
+        # and acked the same way, and ``transaction_silent`` marks the record
+        # as holding something the PC has not been shown.
         transaction_suppressed = Signal()
+        transaction_silent = Signal()
+        captured_unreported = Signal()
+        # state_unreported is written the cycle after the handshake, from
+        # these two registers, for the reason pad_write_pending gives: the
+        # commit's own cone grows by two flops instead of sixteen.
+        unreported_update = Signal()
+        unreported_set = Signal()
+        m.d.usb += unreported_update.eq(0)
         transaction_relative_admitted = Signal()
         transaction_relative_overflow = Signal()
         transaction_click_release = Signal()
@@ -653,8 +689,12 @@ class ReportInjectionEngine(Elaboratable):
         captured_click_release_due = Signal()
         m.d.comb += [
             captured_click_release_delta.eq(self.hold_clock - captured_click_release_target),
+            # A press the PC has not been shown yet is not released: the report
+            # that shows it goes out first, so a hold shorter than the device's
+            # report period still reaches the PC as a click one period long
+            # instead of vanishing.
             captured_click_release_due.eq(
-                captured_click_active & ~captured_click_release_delta[-1]
+                captured_click_active & ~captured_click_release_delta[-1] & ~captured_unreported
             ),
         ]
         candidate_x = Signal(signed(33))
@@ -956,6 +996,16 @@ class ReportInjectionEngine(Elaboratable):
 
         m.d.usb += self.command_committed.eq(0)
         m.d.usb += self.absolute_commit_pulse.eq(0)
+        m.d.usb += self.stationary_taken.eq(0)
+
+        # A scan asked for while the engine is busy is owed, not lost: it runs
+        # as soon as the engine is back in CAPTURE. That matters now that a
+        # tick marks an opening -- a poll just NAKed -- which has to be used
+        # within its own interval, not found again at the next start of frame.
+        # Written before the FSM, so the scan that starts on this very tick
+        # clears the request it is serving.
+        with m.If(self.sof_tick):
+            m.d.usb += deferred_sof.eq(1)
 
         with m.FSM(domain="usb"):
             with m.State("CAPTURE"):
@@ -976,6 +1026,7 @@ class ReportInjectionEngine(Elaboratable):
                         captured_boot.eq((self.boot_protocol >> self.report_endpoint)[0]),
                         transaction_stationary.eq(0),
                         transaction_suppressed.eq(0),
+                        transaction_silent.eq(0),
                     ]
                     with m.If(self.report_last):
                         m.d.usb += [
@@ -1071,6 +1122,9 @@ class ReportInjectionEngine(Elaboratable):
                         state_absolute_live.eq(state_absolute_live | selected_state_mask),
                         # The pad record follows a cycle later, released.
                         pad_write_pending.eq(1),
+                        # A fresh record has nothing the PC is owed.
+                        unreported_update.eq(1),
+                        unreported_set.eq(0),
                         seed_index.eq(seed_index + 1),
                         cache_copy_index.eq(0),
                     ]
@@ -1104,6 +1158,14 @@ class ReportInjectionEngine(Elaboratable):
                     stationary_predicate_mask_q.eq(scan_mask_pending),
                     stationary_predicate_click_q.eq(scan_click_pending),
                     stationary_predicate_absolute_q.eq(scan_absolute_pending),
+                    stationary_predicate_unreported_q.eq(
+                        scan_record_matches & state_unreported.bit_select(stationary_scan_index, 1)
+                    ),
+                    # As for boot below: only 1..15 can name an endpoint.
+                    stationary_predicate_due_q.eq(
+                        (self.stationary_endpoints >> state_record.endpoint_number[:4])[0]
+                        & (state_record.endpoint_number[4:] == 0)
+                    ),
                     stationary_predicate_last_q.eq(scan_last),
                     stationary_predicate_index_q.eq(stationary_scan_index),
                     stationary_predicate_interface_q.eq(state_record.interface_number),
@@ -1117,19 +1179,32 @@ class ReportInjectionEngine(Elaboratable):
                     stationary_predicate_report_id_q.eq(state_record.report_id),
                     stationary_predicate_report_length_q.eq(state_record.report_length),
                     stationary_decision_valid.eq(stationary_predicate_valid_q),
+                    # Two reasons for a transaction. Something the PC is owed
+                    # -- a residual, a click falling due, a record no report
+                    # has shown -- needs a report, so it waits for the
+                    # endpoint's next opportunity. A command needs only to be
+                    # committed and acked, so it is served whether or not
+                    # there is one, and silently when there is not.
                     stationary_decision_pending.eq(
                         (
-                            stationary_predicate_motion_q
+                            (
+                                (
+                                    stationary_predicate_motion_q
+                                    | stationary_predicate_click_q
+                                    | stationary_predicate_unreported_q
+                                )
+                                & stationary_predicate_due_q
+                            )
                             | stationary_predicate_relative_q
                             | stationary_predicate_button_q
                             | stationary_predicate_mask_q
-                            | stationary_predicate_click_q
                             | stationary_predicate_absolute_q
                         )
                         # A report-layout template must not be synthesised
                         # onto an endpoint sending boot-layout reports.
                         & ~stationary_predicate_boot_q
                     ),
+                    stationary_decision_silent.eq(~stationary_predicate_due_q),
                     stationary_decision_last.eq(stationary_predicate_last_q),
                     stationary_decision_index.eq(stationary_predicate_index_q),
                     stationary_decision_interface.eq(stationary_predicate_interface_q),
@@ -1151,7 +1226,18 @@ class ReportInjectionEngine(Elaboratable):
                         report_length.eq(stationary_decision_report_length),
                         transaction_mapped.eq(1),
                         transaction_stationary.eq(1),
-                        transaction_suppressed.eq(store.active_native_only),
+                        transaction_suppressed.eq(
+                            store.active_native_only | stationary_decision_silent
+                        ),
+                        # A NATIVE_ONLY layout is never owed a report of ours.
+                        transaction_silent.eq(
+                            stationary_decision_silent & ~store.active_native_only
+                        ),
+                        # A report is going out: the opportunity is spent.
+                        self.stationary_taken.eq(
+                            ~stationary_decision_silent & ~store.active_native_only
+                        ),
+                        self.stationary_taken_endpoint.eq(stationary_decision_endpoint),
                         stationary_load_index.eq(0),
                         stationary_fetch_index.eq(0),
                     ]
@@ -1329,6 +1415,7 @@ class ReportInjectionEngine(Elaboratable):
                         captured_raw_click_restore.eq(state_record.click_restore),
                         captured_raw_held_mask.eq(pad_record.held_mask),
                         captured_raw_axis_locks.eq(pad_record.axis_locks),
+                        captured_unreported.eq(state_unreported.bit_select(selected_state, 1)),
                         *[
                             captured_raw_held_values[k].eq(pad_record.held_values[k])
                             for k in range(ABSOLUTE_CHANNELS)
@@ -1671,6 +1758,7 @@ class ReportInjectionEngine(Elaboratable):
                         transaction_click_release.eq(0),
                         transaction_stationary.eq(0),
                         transaction_suppressed.eq(0),
+                        transaction_silent.eq(0),
                         transaction_mapped.eq(0),
                         transaction_invalidated.eq(0),
                     ]
@@ -1784,6 +1872,11 @@ class ReportInjectionEngine(Elaboratable):
                                 self.held_mask.eq(working_held_mask),
                                 # The pad record lands next cycle (see pad_write_pending).
                                 pad_write_pending.eq(1),
+                                # So does the record's unreported bit: set by a
+                                # silent commit, cleared by any report -- the
+                                # device's or ours -- that carried the record.
+                                unreported_update.eq(1),
+                                unreported_set.eq(transaction_silent),
                                 self.last_committed_command_sequence.eq(transaction_sequence),
                             ]
                         with m.If(
@@ -1816,6 +1909,7 @@ class ReportInjectionEngine(Elaboratable):
                             transaction_click_release.eq(0),
                             transaction_stationary.eq(0),
                             transaction_suppressed.eq(0),
+                            transaction_silent.eq(0),
                             transaction_mapped.eq(0),
                             transaction_invalidated.eq(0),
                             output_started.eq(0),
@@ -1863,6 +1957,17 @@ class ReportInjectionEngine(Elaboratable):
         with m.If(overflow_committed & (self.command_overflow != (1 << 32) - 1)):
             m.d.usb += self.command_overflow.eq(self.command_overflow + 1)
 
+        # The cycle after a commit or a seed; selected_state still names its
+        # layout, as it does for the pad record's write.
+        with m.If(unreported_update):
+            m.d.usb += state_unreported.eq(
+                Mux(
+                    unreported_set,
+                    state_unreported | selected_state_mask,
+                    state_unreported & ~selected_state_mask,
+                )
+            )
+
         # After the FSM: a map activated mid-walk restarts it from slot 0.
         with m.If(store.activated):
             m.d.usb += [
@@ -1877,6 +1982,7 @@ class ReportInjectionEngine(Elaboratable):
                 state_buttons_live.eq(0),
                 state_masks_live.eq(0),
                 state_absolute_live.eq(0),
+                state_unreported.eq(0),
                 seed_pending.eq(0),
             ]
 

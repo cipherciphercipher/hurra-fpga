@@ -1325,6 +1325,56 @@ async def _quiesce(ctx, host) -> None:
     )
 
 
+def test_host_marks_each_naked_poll_as_its_endpoints_report_opportunity() -> None:
+    """The wiring behind one-report-per-poll: real polls, real NAKs, one endpoint.
+
+    The device NAKs every poll of endpoint 1. Its bit stands from the NAK to
+    the next poll's IN token, is spent when the engine takes it, and no other
+    endpoint's bit ever moves -- not the OUT endpoint's, whose NAKed write is
+    not a poll.
+    """
+    target = _out_target()
+    target.out_script.append(NAK)
+    endpoint_1 = 1 << 1
+
+    async def bench(ctx, host) -> None:
+        await wait_until(
+            ctx,
+            lambda: ctx.get(host.report_opportunities) == endpoint_1,
+            limit=5_000,
+            what="an opportunity on endpoint 1",
+        )
+
+        # Taken: spent at once, and opened again by the next NAKed poll.
+        naks = ctx.get(host.poll_naks)
+        ctx.set(host.stationary_taken_endpoint, 1)
+        ctx.set(host.stationary_taken, 1)
+        await ctx.tick("usb")
+        ctx.set(host.stationary_taken, 0)
+        assert ctx.get(host.report_opportunities) == 0
+        await wait_until(
+            ctx, lambda: ctx.get(host.poll_naks) > naks, limit=5_000, what="the next NAKed poll"
+        )
+        assert ctx.get(host.report_opportunities) == endpoint_1
+
+        # A NAKed write to the OUT endpoint in the middle of it all.
+        await _host_send_out(ctx, host, bytes([1, 2, 3]))
+
+        naks = ctx.get(host.poll_naks)
+        opened = 0
+        seen = set()
+        for _ in range(6_000):
+            await ctx.tick("usb")
+            opened += ctx.get(host.report_opportunity_opened)
+            seen.add(ctx.get(host.report_opportunities))
+        # One opening per NAKed poll; closed from each IN token to its NAK.
+        assert opened == ctx.get(host.poll_naks) - naks > 4
+        assert seen == {0, endpoint_1}
+        assert target.out_packets[0].handshake == NAK
+
+    _simulate_host_against(target, bench)
+
+
 def test_host_writes_out_packets_between_in_polls_and_counts_only_in_polls() -> None:
     target = _out_target()
     # The device NAKs the first write: a NAKed OUT must not read as a NAKed poll.

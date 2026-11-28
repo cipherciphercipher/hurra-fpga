@@ -67,7 +67,18 @@ class ReportInjectionDataPlane(Elaboratable):
         self.output_endpoint = Signal(4)
         self.output_report_id = Signal(8)
 
+        #: Starts a scan for stationary work. Named for the start of frame that
+        #: once was its only source; the top level also pulses it at every link
+        #: slot, when a command may have arrived, and at every NAKed poll.
         self.sof_tick = Signal()
+        #: Endpoints with a report opportunity the device left unused, and the
+        #: engine's word that it has taken one; see
+        #: ``ReportInjectionEngine.stationary_endpoints``. All ones undriven.
+        self.stationary_endpoints = Signal(
+            MAX_ENDPOINT_NUMBER + 1, init=(1 << (MAX_ENDPOINT_NUMBER + 1)) - 1
+        )
+        self.stationary_taken = Signal()
+        self.stationary_taken_endpoint = Signal(4)
         #: Free-running 125 us count a timed click's hold is measured against;
         #: see ``ReportInjectionEngine.hold_clock``.
         self.hold_clock = Signal(32)
@@ -471,6 +482,9 @@ class ReportInjectionDataPlane(Elaboratable):
             engine.report_endpoint.eq(self.report_endpoint),
             self.report_ready.eq(engine.report_ready),
             engine.sof_tick.eq(self.sof_tick),
+            engine.stationary_endpoints.eq(self.stationary_endpoints),
+            self.stationary_taken.eq(engine.stationary_taken),
+            self.stationary_taken_endpoint.eq(engine.stationary_taken_endpoint),
             engine.boot_protocol.eq(self.boot_protocol),
             engine.hold_clock.eq(self.hold_clock),
             monitor.report_valid.eq(engine.output_valid),
@@ -918,6 +932,21 @@ class CynthionMouseHostTop(Elaboratable):
         # sits beside the control relay, and this reaches the engine's report
         # capture and the plane's command decode.
         plane_boot_protocol = Signal.like(host.boot_protocol)
+        # And the report opportunities, with the tick that starts a scan for
+        # stationary work. Three sources start one: a start of frame, as
+        # always; a link slot boundary, because that is when a command can
+        # have arrived and at Full Speed the next frame is up to 1 ms away,
+        # eight commands later; and a NAKed poll, which is when an
+        # opportunity opens. Registered together so the engine's CAPTURE state
+        # sees one flop rather than an OR spanning the host and the SPI link.
+        plane_opportunities = Signal.like(host.report_opportunities)
+        plane_scan_tick = Signal()
+        m.d.usb += [
+            plane_opportunities.eq(host.report_opportunities),
+            plane_scan_tick.eq(
+                host.scheduler.frame_tick | spi_link.slot_start | host.report_opportunity_opened
+            ),
+        ]
         m.d.usb += [
             plane_session_active.eq(host.enumerated),
             plane_link_ready.eq(mcu_ready),
@@ -956,7 +985,12 @@ class CynthionMouseHostTop(Elaboratable):
             injection_plane.report_endpoint.eq(host.report_endpoint),
             host.report_ready.eq(injection_plane.report_ready),
             injection_plane.output_ready.eq(device.report_ready),
-            injection_plane.sof_tick.eq(host.scheduler.frame_tick),
+            injection_plane.sof_tick.eq(plane_scan_tick),
+            # One report per poll interval, the device's or ours: the engine
+            # emits a stationary report only into a poll the device NAKed.
+            injection_plane.stationary_endpoints.eq(plane_opportunities),
+            host.stationary_taken.eq(injection_plane.stationary_taken),
+            host.stationary_taken_endpoint.eq(injection_plane.stationary_taken_endpoint),
             # Real time, not relayed reports: the slot counter free-runs at one
             # tick per 125 us whatever the device or the link is doing, so a
             # timed click lasts what was asked on a still mouse and on a 1 kHz

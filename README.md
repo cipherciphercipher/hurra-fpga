@@ -120,6 +120,14 @@ The FRDM-MCXN947 firmware compiles a field map from the device's report descript
 uploads it to the Cynthion. Console commands then become injection requests. With no MCU
 attached no map is ever active and every report passes through unmodified.
 
+The PC is never offered more reports than the device's own descriptor promises. A command
+is taken in at once, and what it changes goes out with the device's next report. When the
+device has none, the Cynthion sends one of its own, but only in place of a poll the device
+answered with a NAK, so there is at most one report per poll interval either way. Several
+commands arriving inside one interval are added up into that one report, and motion too large
+for the report's field carries over into the following ones. A still device with nothing
+pending NAKs through the clone exactly as it does on its own.
+
 ### Firmware
 
 Building needs `arm-none-eabi-gcc` and `python3` on `PATH`. Flashing needs NXP LinkServer and
@@ -267,6 +275,12 @@ point at a device with nothing to send.
 `relay_drops` is the only record of a report the relay discarded. Its `unmatched` field counts
 reports for an endpoint the clone does not serve, and `congested` counts reports dropped on a
 full endpoint queue. Both should read 0.
+
+While commands are being injected, three deltas over the same window say whether the report
+cadence is holding: `synthesized_reports` never grows faster than `poll_naks`, because each
+report the Cynthion sends itself takes the place of one NAKed poll; `relay_drops.congested`
+stays flat; and `spi_queue_full` stays flat, because a command no longer has to wait for a
+report before the next one can be taken.
 
 ## Development
 
