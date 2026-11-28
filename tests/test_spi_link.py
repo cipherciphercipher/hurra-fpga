@@ -215,6 +215,7 @@ def test_slots_have_exact_cadence_clock_count_and_mode_zero_edges() -> None:
     payload = DescriptorFragmentPayload(
         descriptor_generation=3,
         interface_number=2,
+        endpoint_number=0,
         offset=0,
         total=3,
         data=b"abc" + bytes(15),
@@ -304,6 +305,7 @@ def test_message_queued_during_active_transfer_is_ready_for_next_slot() -> None:
     payload = DescriptorFragmentPayload(
         descriptor_generation=0x1234,
         interface_number=2,
+        endpoint_number=0,
         offset=7,
         total=9,
         data=bytes(range(18)),
@@ -393,6 +395,7 @@ def test_frame_fill_at_slot_boundary_never_uses_stale_first_ram_byte(
     payload = DescriptorFragmentPayload(
         descriptor_generation=0x1234,
         interface_number=2,
+        endpoint_number=0,
         offset=7,
         total=9,
         data=bytes(range(18)),
@@ -435,6 +438,7 @@ def test_not_ready_sends_idle_keeps_queued_message_and_discards_return() -> None
     tx_payload = DescriptorFragmentPayload(
         descriptor_generation=1,
         interface_number=0,
+        endpoint_number=0,
         offset=0,
         total=1,
         data=b"x" + bytes(17),
@@ -498,6 +502,7 @@ def test_message_is_retained_while_mcu_ready_is_low() -> None:
     tx_payload = DescriptorFragmentPayload(
         descriptor_generation=1,
         interface_number=0,
+        endpoint_number=0,
         offset=0,
         total=1,
         data=b"z" + bytes(17),

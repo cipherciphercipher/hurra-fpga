@@ -1,6 +1,6 @@
-from amaranth import Elaboratable, Module, Mux, Signal
+from amaranth import Const, Elaboratable, Module, Mux, Signal
 
-from .descriptors import DESCRIPTOR_ENTRY_COUNT
+from .descriptors import DESCRIPTOR_ENTRY_COUNT, MAX_ENDPOINTS
 from .injection_wire import INJ_TYPE_DESCRIPTOR_FRAGMENT
 
 __all__ = ["DescriptorExportEngine"]
@@ -21,6 +21,20 @@ class DescriptorExportEngine(Elaboratable):
         self.start = Signal()
         self.busy = Signal()
         self.done = Signal()
+
+        #: The host's captured interrupt-IN endpoint table: entry k, for
+        #: k < endpoint_count, serves interface endpoint_interfaces[k] on
+        #: endpoint number endpoint_numbers[k]. Every fragment carries the
+        #: number for its descriptor's interface, so the MCU can address a
+        #: field map before the device has sent a single report. Left
+        #: undriven, every fragment says 0: "not known".
+        self.endpoint_count = Signal(range(MAX_ENDPOINTS + 1))
+        self.endpoint_interfaces = [
+            Signal(8, name=f"endpoint_interface_{k}") for k in range(MAX_ENDPOINTS)
+        ]
+        self.endpoint_numbers = [
+            Signal(4, name=f"endpoint_number_{k}") for k in range(MAX_ENDPOINTS)
+        ]
 
         self.message_valid = Signal()
         self.message_ready = Signal()
@@ -51,6 +65,21 @@ class DescriptorExportEngine(Elaboratable):
         _PAYLOAD_RESPONSE = 2
         payload_state = Signal(range(3), init=_PAYLOAD_IDLE)
         payload_data_byte = (payload_address_q >= 8) & (payload_address_q < 26)
+
+        # The endpoint serving the descriptor's interface: the lowest table
+        # entry that names it, 0 when none does. Registered every cycle from
+        # registers, so it adds no path to anything; it is a cycle behind
+        # descriptor_interface, and a payload byte is read no sooner than two
+        # cycles after its request (the PIPELINE state below).
+        descriptor_endpoint = Signal(4)
+        endpoint_lookup = Const(0, 4)
+        for k in reversed(range(MAX_ENDPOINTS)):
+            endpoint_lookup = Mux(
+                (self.endpoint_count > k) & (self.endpoint_interfaces[k] == descriptor_interface),
+                self.endpoint_numbers[k],
+                endpoint_lookup,
+            )
+        m.d.usb += descriptor_endpoint.eq(endpoint_lookup)
 
         # These outputs are deliberately not gated with ``store.clear``.
         #
@@ -96,7 +125,7 @@ class DescriptorExportEngine(Elaboratable):
             with m.Case(2):
                 m.d.comb += self.message_payload_data.eq(descriptor_interface)
             with m.Case(3):
-                m.d.comb += self.message_payload_data.eq(0)
+                m.d.comb += self.message_payload_data.eq(descriptor_endpoint)
             with m.Case(4):
                 m.d.comb += self.message_payload_data.eq(fragment_offset[:8])
             with m.Case(5):

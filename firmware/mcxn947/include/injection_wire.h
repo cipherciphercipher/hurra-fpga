@@ -189,6 +189,7 @@
 #define INJ_COUNTERS_COUNTER5_OFFSET 22u
 #define INJ_DESCRIPTOR_FRAGMENT_DESCRIPTOR_GENERATION_OFFSET 0u
 #define INJ_DESCRIPTOR_FRAGMENT_INTERFACE_NUMBER_OFFSET 2u
+#define INJ_DESCRIPTOR_FRAGMENT_ENDPOINT_NUMBER_OFFSET 3u
 #define INJ_DESCRIPTOR_FRAGMENT_OFFSET_OFFSET 4u
 #define INJ_DESCRIPTOR_FRAGMENT_TOTAL_OFFSET 6u
 #define INJ_DESCRIPTOR_FRAGMENT_DATA_OFFSET 8u
@@ -386,7 +387,7 @@ _Static_assert(sizeof(inj_counters_payload_t) == INJ_FRAME_PAYLOAD_SIZE,
 typedef struct __attribute__((packed)) {
     uint16_t descriptor_generation;
     uint8_t interface_number;
-    uint8_t reserved;
+    uint8_t endpoint_number;
     uint16_t offset;
     uint16_t total;
     uint8_t data[18];
@@ -640,6 +641,8 @@ _Static_assert(offsetof(inj_descriptor_fragment_payload_t, descriptor_generation
                "inj_descriptor_fragment_payload_t.descriptor_generation must sit at its wire offset");
 _Static_assert(offsetof(inj_descriptor_fragment_payload_t, interface_number) == INJ_DESCRIPTOR_FRAGMENT_INTERFACE_NUMBER_OFFSET,
                "inj_descriptor_fragment_payload_t.interface_number must sit at its wire offset");
+_Static_assert(offsetof(inj_descriptor_fragment_payload_t, endpoint_number) == INJ_DESCRIPTOR_FRAGMENT_ENDPOINT_NUMBER_OFFSET,
+               "inj_descriptor_fragment_payload_t.endpoint_number must sit at its wire offset");
 _Static_assert(offsetof(inj_descriptor_fragment_payload_t, offset) == INJ_DESCRIPTOR_FRAGMENT_OFFSET_OFFSET,
                "inj_descriptor_fragment_payload_t.offset must sit at its wire offset");
 _Static_assert(offsetof(inj_descriptor_fragment_payload_t, total) == INJ_DESCRIPTOR_FRAGMENT_TOTAL_OFFSET,

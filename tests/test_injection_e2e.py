@@ -946,6 +946,7 @@ def test_tx_fill_locks_one_producer_and_only_releases_it_after_safe_queue() -> N
             == DescriptorFragmentPayload(
                 descriptor_generation=0,
                 interface_number=2,
+                endpoint_number=0,
                 offset=0,
                 total=19,
                 data=bytes(range(18)),
@@ -1050,6 +1051,7 @@ def test_link_loss_cancels_pending_descriptor_response_before_retry() -> None:
             == DescriptorFragmentPayload(
                 descriptor_generation=0,
                 interface_number=2,
+                endpoint_number=0,
                 offset=0,
                 total=len(descriptor),
                 data=descriptor[:18],

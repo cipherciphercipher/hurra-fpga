@@ -49,7 +49,7 @@ EXPECTED_LAYOUTS = {
     "DESCRIPTOR_FRAGMENT": (
         ("descriptor_generation", 0, 2),
         ("interface_number", 2, 1),
-        ("reserved", 3, 1),
+        ("endpoint_number", 3, 1),
         ("offset", 4, 2),
         ("total", 6, 2),
         ("data", 8, 18),

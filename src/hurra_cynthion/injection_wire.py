@@ -378,6 +378,7 @@ INJ_COUNTERS_COUNTER4_OFFSET = 18
 INJ_COUNTERS_COUNTER5_OFFSET = 22
 INJ_DESCRIPTOR_FRAGMENT_DESCRIPTOR_GENERATION_OFFSET = 0
 INJ_DESCRIPTOR_FRAGMENT_INTERFACE_NUMBER_OFFSET = 2
+INJ_DESCRIPTOR_FRAGMENT_ENDPOINT_NUMBER_OFFSET = 3
 INJ_DESCRIPTOR_FRAGMENT_OFFSET_OFFSET = 4
 INJ_DESCRIPTOR_FRAGMENT_TOTAL_OFFSET = 6
 INJ_DESCRIPTOR_FRAGMENT_DATA_OFFSET = 8
@@ -531,7 +532,7 @@ PAYLOAD_LAYOUTS = {
     "DESCRIPTOR_FRAGMENT": (
         ("descriptor_generation", 0, 2),
         ("interface_number", 2, 1),
-        ("reserved", 3, 1),
+        ("endpoint_number", 3, 1),
         ("offset", 4, 2),
         ("total", 6, 2),
         ("data", 8, 18),
@@ -712,7 +713,7 @@ _PAYLOAD_FIELDS = {
     "DESCRIPTOR_FRAGMENT": (
         ("descriptor_generation", 0, "u16", 2, False),
         ("interface_number", 2, "u8", 1, False),
-        ("reserved", 3, "u8", 1, True),
+        ("endpoint_number", 3, "u8", 1, False),
         ("offset", 4, "u16", 2, False),
         ("total", 6, "u16", 2, False),
         ("data", 8, "bytes", 18, False),
@@ -937,6 +938,7 @@ class CountersPayload:
 class DescriptorFragmentPayload:
     descriptor_generation: int
     interface_number: int
+    endpoint_number: int
     offset: int
     total: int
     data: bytes

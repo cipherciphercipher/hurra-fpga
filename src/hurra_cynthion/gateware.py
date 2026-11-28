@@ -992,6 +992,17 @@ class CynthionMouseHostTop(Elaboratable):
             injection_plane.tx_ready.eq(spi_link.tx_ready),
         ]
 
+        # Each exported descriptor names the endpoint its interface reports on,
+        # from the host's own capture of the configuration descriptor, so the
+        # MCU can upload a field map without first waiting for a report.
+        export = injection_plane.descriptor_export
+        m.d.comb += export.endpoint_count.eq(host.ep_count)
+        for k in range(MAX_ENDPOINTS):
+            m.d.comb += [
+                export.endpoint_interfaces[k].eq(host.ep_interface[k]),
+                export.endpoint_numbers[k].eq(host.ep_number[k]),
+            ]
+
         # The relayed HID interrupt-OUT endpoint and the boot-protocol replay.
         connect_clone_to_host(m, host=host, device=device)
 

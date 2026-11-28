@@ -5,6 +5,7 @@ from amaranth import Elaboratable, Module
 from amaranth.back import rtlil
 from amaranth.sim import Simulator
 
+from hurra_cynthion.descriptor_export import DescriptorExportEngine
 from hurra_cynthion.descriptors import DescriptorStore
 from hurra_cynthion.injection_wire import (
     INJ_TYPE_DESCRIPTOR_FRAGMENT,
@@ -279,6 +280,72 @@ def test_clear_increments_generation_and_aborts_an_in_flight_export() -> None:
         ctx.set(store.clear, 0)
         await ctx.tick("usb")
         assert ctx.get(store.descriptor_generation) == 2
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def test_each_fragment_names_the_endpoint_its_interface_reports_on() -> None:
+    """The MCU addresses a field map by interface AND endpoint.
+
+    The descriptor alone gives it the interface; the endpoint used to be learnt
+    from the device's first report, so a mouse lying still had no map. Every
+    fragment now carries the number from the host's endpoint table, and 0 for
+    an interface the table does not serve.
+    """
+    store = DescriptorStore()
+    engine = DescriptorExportEngine(store)
+
+    class ExportTop(Elaboratable):
+        def elaborate(self, platform):
+            del platform
+            m = Module()
+            m.submodules.store = store
+            m.submodules.engine = engine
+            return m
+
+    simulation = Simulator(ExportTop())
+    simulation.add_clock(1e-6, domain="usb")
+
+    # Entry 1 also names interface 1, as a second IN endpoint would: the lowest
+    # entry wins. Entry 3 is past endpoint_count and is not part of the table.
+    table = [(1, 3), (1, 5), (0, 1), (2, 7)]
+    captured = 3
+    expected = {0: 1, 1: 3, 2: 0}
+
+    async def bench(ctx):
+        ctx.set(engine.endpoint_count, captured)
+        for k, (interface, number) in enumerate(table):
+            ctx.set(engine.endpoint_interfaces[k], interface)
+            ctx.set(engine.endpoint_numbers[k], number)
+        for interface in expected:
+            await seed_descriptor(
+                ctx, store, dtype=0x22, index=0, w_index=interface, data=bytes(range(40))
+            )
+
+        ctx.set(engine.message_ready, 0)
+        ctx.set(engine.start, 1)
+        await ctx.tick("usb")
+        ctx.set(engine.start, 0)
+
+        seen: dict[int, set[int]] = {}
+        for _ in range(3000):
+            if ctx.get(engine.message_valid):
+                payload = await _read_export_payload(ctx, engine)
+                fragment = DescriptorFragmentPayload.from_bytes(payload)
+                seen.setdefault(fragment.interface_number, set()).add(fragment.endpoint_number)
+                ctx.set(engine.message_ready, 1)
+                await ctx.tick("usb")
+                ctx.set(engine.message_ready, 0)
+            else:
+                await ctx.tick("usb")
+            if not ctx.get(engine.busy) and not ctx.get(engine.message_valid):
+                break
+        else:
+            raise AssertionError("descriptor export did not finish within its bounded budget")
+
+        # Three 18-byte fragments an interface, every one with the same answer.
+        assert seen == {interface: {number} for interface, number in expected.items()}
 
     simulation.add_testbench(bench)
     simulation.run()
