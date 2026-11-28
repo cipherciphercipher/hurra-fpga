@@ -375,10 +375,12 @@ static classified_t classify(const char *name)
     } else if (streq(name, "middle")) {
         out.kind = CMD_BUTTON;
         out.button = (uint32_t)KMCMD_BUTTON_MIDDLE;
-    } else if (streq(name, "side1")) {
+    } else if (streq(name, "side1") || streq(name, "ms1")) {
+        // `ms1` / `ms2` are what the MAKCU Python client sends for MOUSE4 and
+        // MOUSE5, matching the lock names lock_ms1 / lock_ms2.
         out.kind = CMD_BUTTON;
         out.button = (uint32_t)KMCMD_BUTTON_SIDE1;
-    } else if (streq(name, "side2")) {
+    } else if (streq(name, "side2") || streq(name, "ms2")) {
         out.kind = CMD_BUTTON;
         out.button = (uint32_t)KMCMD_BUTTON_SIDE2;
     } else if (streq(name, "click")) {

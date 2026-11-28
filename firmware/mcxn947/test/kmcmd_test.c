@@ -1289,6 +1289,21 @@ static void test_locks_and_a_new_session_are_not_paced(void)
     assert(g_mask_count == 2u);  // the first command of the new session: at once
 }
 
+// The client's names for MOUSE4 and MOUSE5 are ms1 and ms2.
+static void test_the_clients_side_button_names_are_accepted(void)
+{
+    setup();
+    assert(line("km.ms1(1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.ms1(1)\r\n>>>") == 0);
+    assert(g_mask_writes[0] == KMCMD_BUTTON_SIDE1);
+    assert(line("km.ms2(1)") == KMCMD_HANDLED);
+    assert(g_mask_writes[1] == (KMCMD_BUTTON_SIDE1 | KMCMD_BUTTON_SIDE2));
+    assert(line("km.side1(0)") == KMCMD_HANDLED);  // the two names are one button
+    assert(g_mask_writes[2] == KMCMD_BUTTON_SIDE2);
+    assert(line("km.ms1()") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.ms1(0)\r\n>>>") == 0);
+}
+
 static void test_click_rejects_an_unknown_button(void)
 {
     setup();
@@ -2067,6 +2082,7 @@ int main(void)
     test_repeated_timed_click_without_a_clock_is_refused();
     test_a_repeating_click_is_superseded_and_dropped_with_the_link();
     test_click_rejects_an_unknown_button();
+    test_the_clients_side_button_names_are_accepted();
     test_a_release_right_behind_its_press_waits_and_goes_out();
     test_a_release_follows_all_of_the_move_asked_for_before_it();
     test_moves_either_side_of_an_edge_stay_either_side();
