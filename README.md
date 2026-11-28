@@ -200,6 +200,7 @@ telemetry; should none arrive, it moves on after 20 ms.
 | `km.lock_ml(s)`, and `lock_mr`, `lock_mm`, `lock_ms1`, `lock_ms2` | `1` hides that real button from the PC. `0` passes it again. |
 | `km.lock_mx(s)`, and `lock_my`, `lock_mw` | `1` drops the mouse's own motion on that axis (X, Y or the wheel) on its way to the PC. `0` passes it again. Injected motion still gets through a locked axis. With no argument, answers `1` in `makcu` mode only when both directions are locked. |
 | `km.lock_mx+(s)`, `km.lock_mx-(s)`, and the same for `my` and `mw` | Locks one direction only. `+` is rightward, downward, or the wheel rolled away from you; `-` is the opposite. |
+| `km.buttons(0)`, `km.buttons()` | Accepted, and answers `0`: the button stream a MAKCU sends is not there to turn off. Turning it on, `km.buttons(1)`, is refused. |
 | `km.version()` | Answers `km.version(hurra-mcxn947 kmcmd 1)`. |
 
 Injection adds to the mouse's own motion, so absolute moves are refused. Button and axis locks
@@ -217,7 +218,7 @@ keyboards but cannot type on them.
 | `nopos` | `getpos`, `screen` |
 | `nocatch` | `catch_ml`, `catch_mr`, `catch_mm`, `catch_ms1`, `catch_ms2` |
 | `nokeyboard` | `press`, `down`, `up`, `string`, `isdown`, `disable`, `mask`, `remap`, `keyboard`, `init` |
-| `nostream` | `buttons`, `axis`, `mouse`, `mo` |
+| `nostream` | `buttons(1)`, `axis`, `mouse`, `mo` |
 | `nodevice` | `baud`, `bypass`, `turbo`, `remap_button`, `remap_axis`, `invert_x`, `invert_y`, `swap_xy`, `led`, `serial`, `log`, `hs`, `release`, `reboot`, `fault`, `device`, `info`, `help` |
 
 ### Gamepad commands

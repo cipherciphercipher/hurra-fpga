@@ -1304,6 +1304,20 @@ static void test_the_clients_side_button_names_are_accepted(void)
     assert(strcmp(g_reply, "km.ms1(0)\r\n>>>") == 0);
 }
 
+// The client turns button monitoring on when it connects and off when it
+// leaves. There is nothing to turn on, and saying so is one stable token.
+static void test_the_button_stream_is_refused_and_switching_it_off_is_not(void)
+{
+    setup();
+    assert(line("km.buttons(1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.buttons(!nostream)\r\n>>>") == 0);
+    assert(line("km.buttons(0)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.buttons(0)\r\n>>>") == 0);
+    assert(line("km.buttons()") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.buttons(0)\r\n>>>") == 0);
+    assert(g_mask_count == 0u && g_step_count == 0u);
+}
+
 static void test_click_rejects_an_unknown_button(void)
 {
     setup();
@@ -2083,6 +2097,7 @@ int main(void)
     test_a_repeating_click_is_superseded_and_dropped_with_the_link();
     test_click_rejects_an_unknown_button();
     test_the_clients_side_button_names_are_accepted();
+    test_the_button_stream_is_refused_and_switching_it_off_is_not();
     test_a_release_right_behind_its_press_waits_and_goes_out();
     test_a_release_follows_all_of_the_move_asked_for_before_it();
     test_moves_either_side_of_an_edge_stay_either_side();

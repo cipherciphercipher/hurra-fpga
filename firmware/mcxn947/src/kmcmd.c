@@ -255,6 +255,7 @@ typedef enum {
     CMD_LOCK_AXIS,  // lock_mx / lock_my / lock_mw and their + / - forms
     CMD_VERSION,
     CMD_ECHO,
+    CMD_BUTTONS_STREAM,  // buttons(0|1): the stream this device does not have
     // pad.* namespace
     CMD_PAD_AXIS,     // lx ly rx ry lt rt: `button` is the channel
     CMD_PAD_HAT,
@@ -314,8 +315,7 @@ static bool classify_refusal(const char *name, classified_t *out)
     }
     // Streaming telemetry back to the host would have to come from the FPGA,
     // which sends only MAP_STATUS, DESCRIPTOR_FRAGMENT and REPORT_FRAGMENT.
-    if (streq(name, "buttons") || streq(name, "axis") || streq(name, "mouse") ||
-        streq(name, "mo")) {
+    if (streq(name, "axis") || streq(name, "mouse") || streq(name, "mo")) {
         out->reason = "nostream";
         return true;
     }
@@ -410,6 +410,8 @@ static classified_t classify(const char *name)
         out.kind = CMD_VERSION;
     } else if (streq(name, "echo")) {
         out.kind = CMD_ECHO;
+    } else if (streq(name, "buttons")) {
+        out.kind = CMD_BUTTONS_STREAM;
     } else if (classify_refusal(name, &out)) {
         out.kind = CMD_REFUSE;
     }
@@ -1495,6 +1497,23 @@ kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size)
             break;
         case CMD_PAD_HOLD:
             handle_pad_hold(&out, name, args, count);
+            break;
+        case CMD_BUTTONS_STREAM:
+            // The MAKCU Python client sends buttons(1) the moment it connects
+            // and buttons(0) when it leaves. There is no stream to turn on:
+            // the MCU sees reports only as they left for the PC, after locks
+            // and injection, which is not what the user's fingers did. Turning
+            // off what is already off is honoured; so is asking, with a 0.
+            if (count >= 1u && args[0] != 0) {
+                emit_refusal(&out, name, "nostream");
+                break;
+            }
+            note_accepted();
+            if (count >= 1u) {
+                emit_ack(&out, name, args, count);
+            } else {
+                emit_value(&out, name, 0);
+            }
             break;
         case CMD_VERSION:
             note_accepted();
