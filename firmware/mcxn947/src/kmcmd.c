@@ -27,11 +27,14 @@ static uint32_t s_reports_per_ms;
 // leave that one held, so each command edits the mask and re-sends the whole
 // thing.
 static uint32_t s_buttons;
-// The mask the sink last received. Diverges from s_buttons after a MAKCU
-// silent release (state 2 clears our copy without a frame) and after a timed
-// click whose hold the engine released itself; "unchanged" is judged against
-// this, not against s_buttons, so an explicit release still goes out.
-static uint32_t s_buttons_sent;
+// The mask the sink will hold once everything already queued has gone out.
+// Diverges from s_buttons after a MAKCU silent release (state 2 clears our
+// copy without a frame); "unchanged" is judged against this, not against
+// s_buttons, so an explicit release still goes out.
+static uint32_t s_buttons_planned;
+// The mask the sink was last actually given. A click presses and releases
+// relative to this, whatever is queued behind it.
+static uint32_t s_buttons_wire;
 static uint32_t s_physical;
 // Which of the real device's own motion is suppressed: kmcmd_axis_lock_t bits.
 // It rides in the same frame as s_physical, so every lock command, button or
@@ -52,30 +55,79 @@ static bool s_abs_hold_pending;
 // namespace the host used.
 static const char *s_prefix = "km.";
 
-// Pending displacement. Held as int32 because a host may legitimately ask for
-// more counts than one report can carry -- that is the whole reason a move is a
-// budget (see kmcmd.h).
-static int32_t s_pend_x;
-static int32_t s_pend_y;
-static int32_t s_pend_wheel;
-static int32_t s_pend_pan;
+// --- Pending work, in the order it was asked for ---------------------------------
+//
+// A host sends `left(1)`, `move(...)`, `left(0)` and means a drag: the press,
+// then ALL of the motion, then the release. Each of those used to take its own
+// road -- a state command went to the sink at once, a move joined a budget
+// drained a step at a time, a click was served ahead of both -- so a release
+// overtook whatever was left of the move before it, and a press followed at
+// once by its release was refused `busy` because the first still held the
+// sink's one slot. Everything now waits in one queue and leaves in order.
+//
+// A move is still a budget (see kmcmd.h): a MOVE entry holds counts and is
+// drained in bounded steps, and a move asked for while the newest entry is a
+// move adds to it, so a stream of moves is one entry however long it is.
+#define WORK_QUEUE_DEPTH 32u
 
-// Per-axis cap for the current motion budget. KMCMD_STEP_MAX unless a segment
-// count asked for something finer.
-static int32_t s_step_cap;
+typedef enum {
+    WORK_MOVE = 0,  // counts still owed, per axis
+    WORK_BUTTONS,   // BUTTON_STATE: the whole injected mask
+    WORK_PHYSICAL,  // PHYSICAL_MASK: the whole button mask and the axis locks
+    WORK_CLICK,     // `repeats` presses of `mask`, each released again
+} work_kind_t;
 
-// Pending click. `s_click_release_pending` is the second half of a click whose
-// release this module drives itself; a click given an explicit hold instead
-// leaves the release to the engine's hold_reports and queues no second half.
-static uint32_t s_click_mask;
-static uint32_t s_click_remaining;
-static uint32_t s_click_hold;
-static bool s_click_release_pending;
+typedef struct {
+    uint8_t kind;
+    uint8_t axis_locks;  // PHYSICAL
+    bool release_owed;   // CLICK: an untimed press went out; its release has not
+    uint32_t mask;       // BUTTONS / PHYSICAL: the whole mask; CLICK: the bit
+    uint32_t hold;       // BUTTONS / CLICK: hold ticks, 0 for none
+    uint32_t repeats;    // CLICK: presses still owed
+    // MOVE. int32 because a host may ask for more counts than one report can
+    // carry -- that is the whole reason a move is a budget.
+    int32_t x;
+    int32_t y;
+    int32_t wheel;
+    int32_t pan;
+    int32_t cap;         // MOVE: per-axis step; KMCMD_STEP_MAX unless segments asked finer
+} work_t;
+
+static work_t s_work[WORK_QUEUE_DEPTH];
+static uint32_t s_work_head;
+static uint32_t s_work_count;
+
 // A repeated timed click between presses: the next one is not due until the
 // slot clock reaches s_click_due. The FPGA releases each press itself after
-// s_click_hold ticks, so the wait is the hold plus an equal gap.
+// its hold, so the wait is the hold plus an equal gap. Belongs to the CLICK
+// entry at the head of the queue.
 static bool s_click_waiting;
 static uint32_t s_click_due;
+
+// --- Pace: one command per report ---------------------------------------------
+//
+// The FPGA takes a command at once but shows the PC only one report per poll
+// interval, and adds up what arrives in between. Two commands inside one
+// interval are therefore one report: harmless for two steps of a move, fatal
+// for a press and its release, which cancel before either is seen, and wrong
+// for a release that lands in the same report as the last of a long move still
+// queued up behind it in the FPGA. So a motion step waits for a report to have
+// gone out since the last command, and a button edge waits for one that went
+// out comfortably after it -- the report that shows the PC everything sent so
+// far. The reports are the sink's count of the FPGA's own telemetry, and what
+// each one showed is read from it too: a button edge has been shown when a
+// report has the buttons it changed in their new state, a step of motion when
+// a report moved. Where the telemetry cannot say, a report seen comfortably
+// after the command is taken as the one that carried it; and when no report
+// is seen at all (telemetry is best effort) a timeout stands in.
+static bool s_paced;           // a paced command has gone out this session
+static uint32_t s_emit_slot;   // the slot clock when the last one did
+static uint32_t s_emit_reports;
+static uint32_t s_seen_reports;
+static bool s_emit_shown;      // a report is known to have carried it
+static bool s_emit_is_edge;    // it was a button mask, not a step of motion
+static uint32_t s_emit_mask;   // the mask it set ...
+static uint32_t s_emit_changed;  // ... and which of its bits were new
 
 static uint32_t s_accepted;
 static uint32_t s_refused;
@@ -108,6 +160,21 @@ static bool is_space(char c)
 static int32_t abs32(int32_t v)
 {
     return (v < 0) ? -v : v;
+}
+
+// A budget is a sum of what the host asked for, and the host chooses the
+// terms: two moves of INT32_MAX must leave a very long move, not a wrapped
+// one in the other direction (and signed overflow is undefined besides).
+static int32_t add_saturating(int32_t a, int32_t b)
+{
+    const int64_t sum = (int64_t)a + (int64_t)b;
+    if (sum > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (sum < -INT32_MAX) {
+        return -INT32_MAX;  // not INT32_MIN: every budget must survive abs32()
+    }
+    return (int32_t)sum;
 }
 
 // --- bounded reply builder --------------------------------------------------
@@ -546,6 +613,191 @@ static int16_t take(int32_t *budget, int32_t cap)
     return (int16_t)step;
 }
 
+// --- the pace ---------------------------------------------------------------
+
+static bool pace_bound(void)
+{
+    return s_ops.slot_clock != NULL && s_ops.reports_seen != NULL;
+}
+
+// Slots since the last paced command went out. The clock wraps every 149
+// hours; unsigned subtraction makes that invisible.
+static uint32_t pace_age(void)
+{
+    return s_ops.slot_clock(s_ops.ctx) - s_emit_slot;
+}
+
+// Note any report the sink has seen since we last looked. Called from every
+// kmcmd_step(), which runs several times a slot, so the slot a report is
+// noticed in is the slot it arrived in, give or take one.
+static void pace_observe(void)
+{
+    if (!pace_bound() || !s_paced) {
+        return;
+    }
+    const uint32_t reports = s_ops.reports_seen(s_ops.ctx);
+    if (reports == s_seen_reports) {
+        return;
+    }
+    s_seen_reports = reports;
+    // A report seen this long after the command left the FPGA after the
+    // command was in, whatever it shows.
+    if (pace_age() >= KMCMD_EDGE_SETTLE_SLOTS) {
+        s_emit_shown = true;
+        return;
+    }
+    // One seen sooner may have left before. What it shows settles it: the
+    // buttons the edge changed, in their new state -- they were in the other
+    // state before, or there would have been no edge -- or, for motion, a
+    // report that moved. (A device moving on its own makes the second of
+    // those true early; the step then shares a report with what follows it,
+    // which is the worst that can come of it.)
+    uint32_t buttons = 0u;
+    bool motion = false;
+    if (s_ops.report_state == NULL || !s_ops.report_state(s_ops.ctx, &buttons, &motion)) {
+        return;
+    }
+    if (s_emit_is_edge) {
+        if (((buttons ^ s_emit_mask) & s_emit_changed) == 0u) {
+            s_emit_shown = true;
+        }
+    } else if (motion) {
+        s_emit_shown = true;
+    }
+}
+
+// A paced command has just been taken by the sink.
+static void pace_mark(bool is_edge, uint32_t mask, uint32_t changed)
+{
+    if (!pace_bound()) {
+        return;
+    }
+    s_paced = true;
+    s_emit_slot = s_ops.slot_clock(s_ops.ctx);
+    s_emit_reports = s_ops.reports_seen(s_ops.ctx);
+    s_seen_reports = s_emit_reports;
+    s_emit_shown = false;
+    s_emit_is_edge = is_edge;
+    s_emit_mask = mask;
+    s_emit_changed = changed;
+}
+
+// A step of motion may go once any report has followed the last command: two
+// steps in one report only add up.
+static bool pace_motion_open(void)
+{
+    if (!pace_bound() || !s_paced) {
+        return true;
+    }
+    return s_seen_reports != s_emit_reports || pace_age() >= KMCMD_PACE_TIMEOUT_SLOTS;
+}
+
+// A button edge may go once a report has shown the PC everything before it.
+static bool pace_edge_open(void)
+{
+    if (!pace_bound() || !s_paced) {
+        return true;
+    }
+    return s_emit_shown || pace_age() >= KMCMD_PACE_TIMEOUT_SLOTS;
+}
+
+// --- the queue --------------------------------------------------------------
+
+static work_t *work_head(void)
+{
+    return &s_work[s_work_head];
+}
+
+static work_t *work_tail(void)
+{
+    return &s_work[(s_work_head + s_work_count - 1u) % WORK_QUEUE_DEPTH];
+}
+
+static void work_pop(void)
+{
+    s_work_head = (s_work_head + 1u) % WORK_QUEUE_DEPTH;
+    s_work_count--;
+    s_click_waiting = false;  // it belonged to the entry that just left
+}
+
+// A zeroed entry of `kind` at the back, or NULL when all 32 are taken.
+static work_t *work_push(work_kind_t kind)
+{
+    if (s_work_count >= WORK_QUEUE_DEPTH) {
+        return NULL;
+    }
+    work_t *entry = &s_work[(s_work_head + s_work_count) % WORK_QUEUE_DEPTH];
+    memset(entry, 0, sizeof(*entry));
+    entry->kind = (uint8_t)kind;
+    s_work_count++;
+    return entry;
+}
+
+// The move a new move adds to: the newest entry, when that is a move. Counts
+// asked for behind a button edge are a different move and must not be drained
+// ahead of it.
+static work_t *work_open_move(void)
+{
+    if (s_work_count != 0u && work_tail()->kind == WORK_MOVE) {
+        return work_tail();
+    }
+    work_t *entry = work_push(WORK_MOVE);
+    if (entry != NULL) {
+        entry->cap = KMCMD_STEP_MAX;
+    }
+    return entry;
+}
+
+// Hand the sink a button mask. Every one that goes out is a paced command.
+static bool send_buttons(uint32_t mask, uint32_t hold)
+{
+    if (s_ops.buttons == NULL || !s_ops.buttons(s_ops.ctx, mask, hold)) {
+        return false;
+    }
+    const uint32_t changed = mask ^ s_buttons_wire;
+    s_buttons_wire = mask;
+    pace_mark(true, mask, changed);
+    return true;
+}
+
+// Queue a whole button mask -- or, with nothing ahead of it and the sink free,
+// send it now, which is what a host typing one command at a time sees. False
+// only when the queue is full.
+static bool submit_buttons(uint32_t mask)
+{
+    if (s_work_count == 0u && pace_edge_open()) {
+        if (send_buttons(mask, 0u)) {
+            return true;
+        }
+        s_dropped++;  // the sink's one slot is taken: wait behind it
+    }
+    work_t *entry = work_push(WORK_BUTTONS);
+    if (entry == NULL) {
+        return false;
+    }
+    entry->mask = mask;
+    return true;
+}
+
+// The same for a physical mask. Not paced: a mask says what to hide, the last
+// one wins, and two in one report are simply the second.
+static bool submit_physical(uint32_t mask, uint8_t axis_locks)
+{
+    if (s_work_count == 0u && s_ops.physical_mask != NULL) {
+        if (s_ops.physical_mask(s_ops.ctx, mask, axis_locks)) {
+            return true;
+        }
+        s_dropped++;
+    }
+    work_t *entry = work_push(WORK_PHYSICAL);
+    if (entry == NULL) {
+        return false;
+    }
+    entry->mask = mask;
+    entry->axis_locks = axis_locks;
+    return true;
+}
+
 // --- command handlers -------------------------------------------------------
 
 static void note_accepted(void)
@@ -608,9 +860,14 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
         emit_refusal(reply, name, blocked);
         return;
     }
+    work_t *move = work_open_move();
+    if (move == NULL) {
+        emit_refusal(reply, name, "busy");
+        return;
+    }
 
-    s_pend_x += args[0];
-    s_pend_y += args[1];
+    move->x = add_saturating(move->x, args[0]);
+    move->y = add_saturating(move->y, args[1]);
 
     // MAKCU's optional segment count. Honoured as a MINIMUM number of steps:
     // it may subdivide further than the field bound requires but never
@@ -634,9 +891,22 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
             cap = per_segment;
         }
     }
-    s_step_cap = cap;
+    move->cap = cap;
     note_accepted();
     emit_ack(reply, name, args, count);
+}
+
+// The undrained wheel or pan across every queued move.
+static int32_t pending_scroll(bool is_pan)
+{
+    int32_t total = 0;
+    for (uint32_t i = 0u; i < s_work_count; ++i) {
+        const work_t *entry = &s_work[(s_work_head + i) % WORK_QUEUE_DEPTH];
+        if (entry->kind == WORK_MOVE) {
+            total = add_saturating(total, is_pan ? entry->pan : entry->wheel);
+        }
+    }
+    return total;
 }
 
 static void handle_scroll(reply_t *reply, const char *name, const int32_t *args, uint32_t count,
@@ -647,7 +917,7 @@ static void handle_scroll(reply_t *reply, const char *name, const int32_t *args,
         // the budget still waiting to be spent.
         note_accepted();
         if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
-            emit_value(reply, name, is_pan ? s_pend_pan : s_pend_wheel);
+            emit_value(reply, name, pending_scroll(is_pan));
         }
         return;
     }
@@ -656,10 +926,15 @@ static void handle_scroll(reply_t *reply, const char *name, const int32_t *args,
         emit_refusal(reply, name, blocked);
         return;
     }
+    work_t *move = work_open_move();
+    if (move == NULL) {
+        emit_refusal(reply, name, "busy");
+        return;
+    }
     if (is_pan) {
-        s_pend_pan += args[0];
+        move->pan = add_saturating(move->pan, args[0]);
     } else {
-        s_pend_wheel += args[0];
+        move->wheel = add_saturating(move->wheel, args[0]);
     }
     note_accepted();
     emit_ack(reply, name, args, count);
@@ -705,29 +980,24 @@ static void handle_button(reply_t *reply, const char *name, uint32_t bit, const 
         return;
     }
 
-    const uint32_t previous = s_buttons;
-    if (args[0] == 1) {
-        s_buttons |= bit;
-    } else {
-        s_buttons &= ~bit;
-    }
-    if (s_buttons == s_buttons_sent) {
-        // The sink already holds exactly this mask. The engine can only ack an
-        // unchanged BUTTON_STATE with a redundant report; ack it here instead.
+    const uint32_t wanted = (args[0] == 1) ? (s_buttons | bit) : (s_buttons & ~bit);
+    if (wanted == s_buttons_planned) {
+        // The sink holds exactly this mask, or will once the queue has drained.
+        // The engine can only ack an unchanged BUTTON_STATE with a redundant
+        // report; ack it here instead.
+        s_buttons = wanted;
         note_accepted();
         emit_ack(reply, name, args, count);
         return;
     }
-    if (s_ops.buttons == NULL || !s_ops.buttons(s_ops.ctx, s_buttons, 0u)) {
-        // Roll back rather than leave our idea of the mask ahead of the FPGA's.
-        // A refusal here is the one-deep command queue being busy, which the
-        // host can retry; silently diverging would make every later edit wrong.
-        s_buttons = previous;
-        s_dropped++;
+    if (!submit_buttons(wanted)) {
+        // Thirty-two commands are already waiting. Nothing was changed, so the
+        // mirror cannot run ahead of what will reach the FPGA; the host retries.
         emit_refusal(reply, name, "busy");
         return;
     }
-    s_buttons_sent = s_buttons;
+    s_buttons = wanted;
+    s_buttons_planned = wanted;
     note_accepted();
     emit_ack(reply, name, args, count);
 }
@@ -784,11 +1054,36 @@ static void handle_click(reply_t *reply, const char *name, const int32_t *args, 
         return;
     }
 
-    s_click_mask = bit;
-    s_click_remaining = repeats;
-    s_click_hold = hold;
-    s_click_release_pending = false;
-    s_click_waiting = false;  // a new click supersedes one still repeating
+    // A click asked for while the newest entry is a click that has not finished
+    // supersedes it: the host changed its mind about how many, and there is no
+    // other way to stop a long run. Behind anything else it queues in turn.
+    work_t *click = NULL;
+    work_t *newest = (s_work_count != 0u) ? work_tail() : NULL;
+    if (newest != NULL && newest->kind == WORK_CLICK && !newest->release_owed) {
+        // Not pressed just now: take its place.
+        click = newest;
+        if (newest == work_head()) {
+            s_click_waiting = false;
+        }
+    } else {
+        click = work_push(WORK_CLICK);
+        if (click != NULL && newest != NULL && newest->kind == WORK_CLICK) {
+            // Its press is down and nothing else will lift it: it keeps its
+            // entry for the release and gives up the rest of its run.
+            newest->repeats = 0u;
+        }
+    }
+    if (click == NULL) {
+        emit_refusal(reply, name, "busy");
+        return;
+    }
+    click->mask = bit;
+    click->repeats = repeats;
+    click->hold = hold;
+    click->release_owed = false;
+    // A click leaves its button up, whatever it was before.
+    s_buttons &= ~bit;
+    s_buttons_planned &= ~bit;
     note_accepted();
     emit_ack(reply, name, args, count);
 }
@@ -805,6 +1100,56 @@ static bool click_gap_elapsed(void)
     }
     const uint32_t late = s_ops.slot_clock(s_ops.ctx) - s_click_due;
     return late < 0x80000000u;
+}
+
+// One half of the click at the head of the queue. True when something went out.
+static bool step_click(work_t *click)
+{
+    if (click->release_owed) {
+        if (!pace_edge_open()) {
+            return false;
+        }
+        if (!send_buttons(s_buttons_wire & ~click->mask, 0u)) {
+            s_dropped++;
+            return false;
+        }
+        click->release_owed = false;
+        if (click->repeats == 0u) {
+            work_pop();
+        }
+        return true;
+    }
+    if (click->repeats == 0u) {
+        work_pop();  // superseded before its first press
+        return false;
+    }
+    if (!click_gap_elapsed() || !pace_edge_open()) {
+        return false;
+    }
+    if (!send_buttons(s_buttons_wire | click->mask, click->hold)) {
+        s_dropped++;
+        return false;
+    }
+    click->repeats--;
+    if (click->hold == 0u) {
+        // Without a hold the release is ours to send, on a later report.
+        click->release_owed = true;
+        return true;
+    }
+    // With one, the engine releases the button itself when the hold expires,
+    // restoring what was held before, so that is what the sink will have.
+    s_buttons_wire &= ~click->mask;
+    if (click->repeats == 0u) {
+        work_pop();
+    } else if (s_ops.slot_clock != NULL) {
+        // The next press follows one more hold after this one's release. Both
+        // ends count the same link slots, and the command latency (a slot or
+        // two) is the same for every press, so the gap the PC sees is the
+        // hold, not the hold plus the latency.
+        s_click_waiting = true;
+        s_click_due = s_ops.slot_clock(s_ops.ctx) + (2u * click->hold);
+    }
+    return true;
 }
 
 static void handle_lock_button(reply_t *reply, const char *name, uint32_t bit, const int32_t *args,
@@ -839,10 +1184,8 @@ static void handle_lock_button(reply_t *reply, const char *name, uint32_t bit, c
         emit_ack(reply, name, args, count);
         return;
     }
-    if (s_ops.physical_mask == NULL ||
-        !s_ops.physical_mask(s_ops.ctx, s_physical, s_axis_locks)) {
-        s_physical = previous;
-        s_dropped++;
+    if (!submit_physical(s_physical, s_axis_locks)) {
+        s_physical = previous;  // the queue is full: nothing changed
         emit_refusal(reply, name, "busy");
         return;
     }
@@ -888,12 +1231,10 @@ static void handle_lock_axis(reply_t *reply, const char *name, uint8_t bits, con
         emit_ack(reply, name, args, count);
         return;
     }
-    if (s_ops.physical_mask == NULL ||
-        !s_ops.physical_mask(s_ops.ctx, s_physical, s_axis_locks)) {
-        // Rolled back for the reason handle_button gives: the mirror must never
-        // run ahead of what the FPGA holds.
+    if (!submit_physical(s_physical, s_axis_locks)) {
+        // The queue is full. Rolled back, so the mirror never runs ahead of
+        // what will reach the FPGA.
         s_axis_locks = previous;
-        s_dropped++;
         emit_refusal(reply, name, "busy");
         return;
     }
@@ -1013,24 +1354,19 @@ static void handle_pad_btn(reply_t *reply, const char *name, const int32_t *args
         return;
     }
     const uint32_t bit = 1u << (uint32_t)(args[0] - 1);
-    const uint32_t previous = s_buttons;
-    if (args[1] == 1) {
-        s_buttons |= bit;
-    } else {
-        s_buttons &= ~bit;
-    }
-    if (s_buttons == s_buttons_sent) {
+    const uint32_t wanted = (args[1] == 1) ? (s_buttons | bit) : (s_buttons & ~bit);
+    if (wanted == s_buttons_planned) {
+        s_buttons = wanted;
         note_accepted();
         emit_ack(reply, name, args, count);
         return;
     }
-    if (!s_ops.buttons(s_ops.ctx, s_buttons, 0u)) {
-        s_buttons = previous;
-        s_dropped++;
+    if (!submit_buttons(wanted)) {
         emit_refusal(reply, name, "busy");
         return;
     }
-    s_buttons_sent = s_buttons;
+    s_buttons = wanted;
+    s_buttons_planned = wanted;
     note_accepted();
     emit_ack(reply, name, args, count);
 }
@@ -1186,115 +1522,130 @@ kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size)
     return KMCMD_HANDLED;
 }
 
-bool kmcmd_step(void)
+// One bounded step of the move at the head of the queue.
+static bool step_move(work_t *move)
 {
-    // Clicks first. A press/release pair is latency-sensitive in a way a
-    // displacement is not: the move still lands wherever it lands, but a click
-    // queued behind a long move would arrive long after the host asked for it.
-    // A repeated timed click that is between presses is not ready, and motion
-    // drains underneath it instead of waiting out the gap.
-    if (s_click_release_pending || (s_click_remaining != 0u && click_gap_elapsed())) {
-        if (s_ops.buttons == NULL) {
-            return false;
-        }
-        if (s_click_release_pending) {
-            const uint32_t mask = s_buttons & ~s_click_mask;
-            if (!s_ops.buttons(s_ops.ctx, mask, 0u)) {
-                s_dropped++;
-                return false;
-            }
-            s_buttons = mask;
-            s_buttons_sent = mask;
-            s_click_release_pending = false;
-            return true;
-        }
-        const uint32_t mask = s_buttons | s_click_mask;
-        if (!s_ops.buttons(s_ops.ctx, mask, s_click_hold)) {
-            s_dropped++;
-            return false;
-        }
-        s_buttons = mask;
-        s_buttons_sent = mask;
-        s_click_remaining--;
-        // With an explicit hold the engine's hold_reports drives the release
-        // (injection.py arms a click-release target from it), so queueing one
-        // here would cut the press short. Without one we owe the release.
-        s_click_release_pending = (s_click_hold == 0u);
-        s_click_waiting = false;
-        if (s_click_hold != 0u) {
-            // The engine restores the pre-click mask when the hold expires, so
-            // that is what the sink will be holding.
-            s_buttons &= ~s_click_mask;
-            s_buttons_sent = s_buttons;
-            if (s_click_remaining != 0u && s_ops.slot_clock != NULL) {
-                // The engine releases this press s_click_hold ticks after it
-                // took the command; the next press follows one more hold
-                // later. Both ends count the same link slots, and the command
-                // latency (a slot or two) is the same for every press, so the
-                // gap the PC sees is the hold, not the hold plus the latency.
-                s_click_waiting = true;
-                s_click_due = s_ops.slot_clock(s_ops.ctx) + (2u * s_click_hold);
-            }
-        }
-        return true;
-    }
-
-    if (s_pend_x == 0 && s_pend_y == 0 && s_pend_wheel == 0 && s_pend_pan == 0) {
+    if (move->x == 0 && move->y == 0 && move->wheel == 0 && move->pan == 0) {
+        work_pop();
         return false;
     }
-    if (s_ops.relative == NULL) {
+    if (s_ops.relative == NULL || !pace_motion_open()) {
         return false;
     }
 
-    int32_t cap = s_step_cap;
+    int32_t cap = move->cap;
     if (cap < 1) {
         cap = KMCMD_STEP_MAX;
     }
 
-    // Snapshot the budgets, because a refusing sink must leave every one of
-    // them exactly as it found them -- the FPGA's command queue is one deep, so
-    // "not now" is routine and must cost nothing.
-    const int32_t saved_x = s_pend_x;
-    const int32_t saved_y = s_pend_y;
-    const int32_t saved_wheel = s_pend_wheel;
-    const int32_t saved_pan = s_pend_pan;
+    // Snapshot the budget, because a refusing sink must leave every part of it
+    // exactly as it found it -- the FPGA's command queue is one deep, so "not
+    // now" is routine and must cost nothing.
+    const work_t saved = *move;
 
-    const int16_t dx = take(&s_pend_x, cap);
-    const int16_t dy = take(&s_pend_y, cap);
+    const int16_t dx = take(&move->x, cap);
+    const int16_t dy = take(&move->y, cap);
     // One notch per step. MAKCU documents the wheel as clamped to a single step
     // per command because Windows rejects a multi-step scroll, so the clamp is
     // on the STEP; the remainder stays queued and the total a host asked for
     // still happens.
-    const int16_t wheel = take(&s_pend_wheel, 1);
-    const int16_t pan = take(&s_pend_pan, 1);
+    const int16_t wheel = take(&move->wheel, 1);
+    const int16_t pan = take(&move->pan, 1);
 
     if (!s_ops.relative(s_ops.ctx, dx, dy, wheel, pan)) {
-        s_pend_x = saved_x;
-        s_pend_y = saved_y;
-        s_pend_wheel = saved_wheel;
-        s_pend_pan = saved_pan;
+        *move = saved;
         s_dropped++;
         return false;
+    }
+    pace_mark(false, 0u, 0u);
+    if (move->x == 0 && move->y == 0 && move->wheel == 0 && move->pan == 0) {
+        work_pop();
     }
     return true;
 }
 
+bool kmcmd_step(void)
+{
+    pace_observe();
+    if (s_work_count == 0u) {
+        return false;
+    }
+
+    // Only ever the head: what was asked for first goes first, and an entry
+    // that is waiting for its report holds back everything behind it.
+    work_t *head = work_head();
+    switch (head->kind) {
+        case WORK_BUTTONS:
+            if (!pace_edge_open()) {
+                return false;
+            }
+            if (!send_buttons(head->mask, head->hold)) {
+                s_dropped++;
+                return false;
+            }
+            work_pop();
+            return true;
+        case WORK_PHYSICAL:
+            if (s_ops.physical_mask == NULL ||
+                !s_ops.physical_mask(s_ops.ctx, head->mask, head->axis_locks)) {
+                s_dropped++;
+                return false;
+            }
+            work_pop();
+            return true;
+        case WORK_CLICK:
+            return step_click(head);
+        default:
+            return step_move(head);
+    }
+}
+
 bool kmcmd_pending(void)
 {
-    return s_pend_x != 0 || s_pend_y != 0 || s_pend_wheel != 0 || s_pend_pan != 0 ||
-           s_click_remaining != 0u || s_click_release_pending;
+    return s_work_count != 0u;
 }
 
 uint32_t kmcmd_pending_counts(void)
 {
-    const int32_t axes[4] = {s_pend_x, s_pend_y, s_pend_wheel, s_pend_pan};
-    uint32_t total = 0u;
+    uint64_t total = 0u;
 
-    for (uint32_t index = 0u; index < 4u; ++index) {
-        const int32_t value = axes[index];
-        total += (uint32_t)(value < 0 ? -value : value);
+    for (uint32_t i = 0u; i < s_work_count; ++i) {
+        const work_t *entry = &s_work[(s_work_head + i) % WORK_QUEUE_DEPTH];
+        if (entry->kind != WORK_MOVE) {
+            continue;
+        }
+        const int32_t axes[4] = {entry->x, entry->y, entry->wheel, entry->pan};
+        for (uint32_t index = 0u; index < 4u; ++index) {
+            total += (uint32_t)abs32(axes[index]);
+        }
     }
-    return total;
+    return (total > UINT32_MAX) ? UINT32_MAX : (uint32_t)total;
+}
+
+// Everything that describes a session with the FPGA, as opposed to how the
+// console is configured.
+static void forget_session(void)
+{
+    s_work_head = 0u;
+    s_work_count = 0u;
+    s_click_waiting = false;
+    s_click_due = 0u;
+    s_paced = false;
+    s_emit_slot = 0u;
+    s_emit_reports = 0u;
+    s_seen_reports = 0u;
+    s_emit_shown = false;
+    s_emit_is_edge = false;
+    s_emit_mask = 0u;
+    s_emit_changed = 0u;
+    s_buttons = 0u;
+    s_buttons_planned = 0u;
+    s_buttons_wire = 0u;
+    s_physical = 0u;
+    s_axis_locks = 0u;
+    s_abs_mask = 0u;
+    s_abs_hold_pending = false;
+    memset(s_abs_values, 0, sizeof(s_abs_values));
 }
 
 void kmcmd_set_link(bool up)
@@ -1303,24 +1654,9 @@ void kmcmd_set_link(bool up)
         return;
     }
     // The FPGA drops session_active and its RX sequence window with the link,
-    // so every queued count and every mask we think we set is void. Replaying
+    // so everything queued and every mask we think we set is void. Replaying
     // them into a fresh session would be a stale move and a stuck button.
-    s_pend_x = 0;
-    s_pend_y = 0;
-    s_pend_wheel = 0;
-    s_pend_pan = 0;
-    s_click_mask = 0u;
-    s_click_remaining = 0u;
-    s_click_hold = 0u;
-    s_click_release_pending = false;
-    s_click_waiting = false;
-    s_buttons = 0u;
-    s_buttons_sent = 0u;
-    s_physical = 0u;
-    s_axis_locks = 0u;
-    s_abs_mask = 0u;
-    s_abs_hold_pending = false;
-    memset(s_abs_values, 0, sizeof(s_abs_values));
+    forget_session();
 }
 
 void kmcmd_set_mode(kmcmd_mode_t mode)
@@ -1346,24 +1682,7 @@ void kmcmd_init(const kmcmd_ops_t *ops)
     // The gateware times a hold on its 125 us link slot counter, so 8 to the
     // millisecond whatever the device's speed (see kmcmd.h).
     s_reports_per_ms = 8u;
-    s_buttons = 0u;
-    s_buttons_sent = 0u;
-    s_physical = 0u;
-    s_axis_locks = 0u;
-    s_abs_mask = 0u;
-    s_abs_hold_pending = false;
-    memset(s_abs_values, 0, sizeof(s_abs_values));
-    s_pend_x = 0;
-    s_pend_y = 0;
-    s_pend_wheel = 0;
-    s_pend_pan = 0;
-    s_step_cap = KMCMD_STEP_MAX;
-    s_click_mask = 0u;
-    s_click_remaining = 0u;
-    s_click_hold = 0u;
-    s_click_release_pending = false;
-    s_click_waiting = false;
-    s_click_due = 0u;
+    forget_session();
     s_accepted = 0u;
     s_refused = 0u;
     s_dropped = 0u;

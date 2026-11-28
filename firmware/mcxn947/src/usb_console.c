@@ -442,6 +442,18 @@ static uint32_t km_slot_clock(void *ctx)
     return link_slot_clock();
 }
 
+static uint32_t km_reports_seen(void *ctx)
+{
+    (void)ctx;
+    return link_inject_reports_seen();
+}
+
+static bool km_report_state(void *ctx, uint32_t *buttons, bool *motion)
+{
+    (void)ctx;
+    return link_inject_report_state(buttons, motion);
+}
+
 static const kmcmd_ops_t s_kmcmd_ops = {
     .relative = km_relative,
     .buttons = km_buttons,
@@ -451,6 +463,8 @@ static const kmcmd_ops_t s_kmcmd_ops = {
     .ready = km_ready,
     .device_class = km_device_class,
     .slot_clock = km_slot_clock,
+    .reports_seen = km_reports_seen,
+    .report_state = km_report_state,
     .ctx = NULL,
 };
 

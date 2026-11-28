@@ -1689,6 +1689,21 @@ bool link_inject_ready(void)
     return s_ready && (inj_session_phase(&s_inj) == INJ_PHASE_INJECTING);
 }
 
+uint32_t link_inject_reports_seen(void)
+{
+    // One aligned read of a counter the ISR owns, as link_slot_clock() below.
+    return s_inj.layout_reports_seen;
+}
+
+bool link_inject_report_state(uint32_t *buttons, bool *motion)
+{
+    // Three fields the ISR writes together: masked, so they are one report's.
+    const uint32_t was_enabled = link_retire_irq_mask();
+    const bool known = inj_session_report_state(&s_inj, buttons, motion);
+    link_retire_irq_restore(was_enabled);
+    return known;
+}
+
 uint32_t link_slot_clock(void)
 {
     // One aligned read of a counter the ISR owns, for the reason

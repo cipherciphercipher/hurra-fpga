@@ -94,6 +94,7 @@ static void forget_device(inj_session_t *s, uint16_t generation)
     s->length_conflict = false;
     s->upload_wait_slots = 0u;
     s->unprompted_uploads = 0u;
+    s->seen_known = false;
     s->abs_release_slots = 0u;
     s->complete_mask = 0u;
     s->judged_mask = 0u;
@@ -240,6 +241,75 @@ static bool is_layout_report(const inj_session_t *s, const inj_report_fragment_p
     return s->layout.report_id == 0u || frag->data[0] == s->layout.report_id;
 }
 
+// Field [bit_offset, bit_offset + bit_width) of a report whose first
+// `available` bytes are `data`, least significant bit first. False when the
+// field is not wholly inside them, or is wider than a word.
+static bool report_field(const uint8_t *data, uint32_t available, uint16_t bit_offset,
+                         uint8_t bit_width, uint32_t *raw)
+{
+    if (bit_width == 0u || bit_width > 32u) {
+        return false;
+    }
+    if (((uint32_t)bit_offset + bit_width + 7u) / 8u > available) {
+        return false;
+    }
+    uint32_t value = 0u;
+    for (uint8_t i = 0u; i < bit_width; ++i) {
+        const uint32_t bit = (uint32_t)bit_offset + i;
+        if (((data[bit / 8u] >> (bit % 8u)) & 1u) != 0u) {
+            value |= 1u << i;
+        }
+    }
+    *raw = value;
+    return true;
+}
+
+// Read the buttons and the motion out of the layout's report as the FPGA
+// handed it to the PC. A pad's axes are positions, not motion, so only its
+// buttons are read.
+static void note_report_state(inj_session_t *s, const inj_report_fragment_payload_t *frag)
+{
+    const uint32_t carried = (uint32_t)sizeof(frag->data);
+    const uint32_t available = (frag->total < carried) ? frag->total : carried;
+    const bool pad = s->device_class == INJ_DEVICE_CLASS_PAD;
+    const uint8_t buttons_kind = pad ? (uint8_t)HID_PAD_KIND_BUTTONS : (uint8_t)HID_MOUSE_BUTTONS;
+    uint32_t buttons = 0u;
+    bool motion = false;
+
+    s->seen_known = false;
+    for (uint8_t i = 0u; i < s->layout.field_count; ++i) {
+        const hid_layout_field_t *field = &s->layout.fields[i];
+        const bool is_buttons = field->kind == buttons_kind;
+        if (pad && !is_buttons) {
+            continue;
+        }
+        uint32_t raw = 0u;
+        if (!report_field(frag->data, available, field->bit_offset, field->bit_width, &raw)) {
+            return;
+        }
+        if (!is_buttons) {
+            motion = motion || (raw != 0u);
+            continue;
+        }
+        for (uint8_t bit = 0u; bit < field->bit_width; ++bit) {
+            const uint32_t number = (uint32_t)field->usage + bit;  // 1 is the first button
+            if (((raw >> bit) & 1u) != 0u && number >= 1u && number <= 32u) {
+                buttons |= 1u << (number - 1u);
+            }
+        }
+    }
+    s->seen_buttons = buttons;
+    s->seen_motion = motion;
+    s->seen_known = true;
+}
+
+bool inj_session_report_state(const inj_session_t *s, uint32_t *buttons, bool *motion)
+{
+    *buttons = s->seen_buttons;
+    *motion = s->seen_motion;
+    return s->seen_known;
+}
+
 // A map is in flight or committed: the phases a first report can correct.
 static bool map_in_hand(const inj_session_t *s)
 {
@@ -254,12 +324,20 @@ void inj_session_observe_report(inj_session_t *s, const inj_report_fragment_payl
     // first one after an upload from the descriptor alone confirms or corrects
     // what that upload assumed. Once a report has spoken for the length, later
     // ones change nothing -- the first decided, as it always has.
-    const bool waiting = s->phase == INJ_PHASE_WAIT_REPORT;
-    const bool unconfirmed = map_in_hand(s) && !s->length_confirmed;
     // A report of any other generation is stale, or a new device's arriving
     // ahead of its descriptors; either way it is not the layout's report.
-    if ((!waiting && !unconfirmed) || !s->have_layout ||
-        !is_current_generation(s, frag->descriptor_generation) || !is_layout_report(s, frag)) {
+    if (!s->have_layout || !is_current_generation(s, frag->descriptor_generation) ||
+        !is_layout_report(s, frag)) {
+        return;
+    }
+    // Counted in every phase: this is the PC being handed a report of the
+    // commanded layout, which is what the console paces its commands on.
+    s->layout_reports_seen++;
+    note_report_state(s, frag);
+
+    const bool waiting = s->phase == INJ_PHASE_WAIT_REPORT;
+    const bool unconfirmed = map_in_hand(s) && !s->length_confirmed;
+    if (!waiting && !unconfirmed) {
         return;
     }
 

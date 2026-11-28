@@ -173,7 +173,7 @@ the MCU waits for the device's first report as it used to, so move the mouse onc
 compiled, `km.*` on a gamepad answers `nomouse` and `pad.*` on a mouse answers `nopad`, whether
 or not the device has reported yet. A keyboard, or any device with neither layout, answers
 `nomouse` to `km.*` and `nopad` to `pad.*`. `km.version()`, `km.echo()` and the no-argument getters
-answer in any state. `busy` means the one-deep command slot was full, so retry. `badargs`,
+answer in any state. `busy` means 32 commands were already waiting their turn, so retry. `badargs`,
 `badstate`, `nobutton` and `unknown` point at the command itself.
 
 ### Mouse commands
@@ -181,6 +181,13 @@ answer in any state. `busy` means the one-deep command slot was full, so retry. 
 A mouse qualifies when its report descriptor has a Generic Desktop Mouse collection with
 relative X and Y in one report, each able to hold ±127. Motion adds to what the mouse reports
 and works on a stationary mouse too. A leading `.` stands for `km.`.
+
+Commands are carried out in the order they arrive, one per report. A press typed straight
+after a release, or the other way round, is not refused and not merged: each waits until a
+report has shown the PC the one before it, so `km.left(1)` and `km.left(0)` sent together are
+a click, and `km.left(1)`, `km.move(...)`, `km.left(0)` are a drag whose release follows the
+last of the motion. The MCU learns that a report has gone out from the Cynthion's own
+telemetry; should none arrive, it moves on after 20 ms.
 
 | Command | Effect |
 |---|---|

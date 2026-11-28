@@ -7,20 +7,27 @@ answers with. Nothing is scripted on either side: the descriptor fragments are
 the gateware's export, the map is whatever the firmware compiles from them, and
 the commands are console lines.
 
-What it shows is the reason DESCRIPTOR_FRAGMENT carries an endpoint number. The
-MCU used to learn the endpoint from the device's first report, so a mouse lying
-still after it was plugged in, or after the MCU link dropped, had no map and
-every ``km.*`` line answered ``notready`` until someone nudged it.
+What it shows first is the reason DESCRIPTOR_FRAGMENT carries an endpoint
+number. The MCU used to learn the endpoint from the device's first report, so
+a mouse lying still after it was plugged in, or after the MCU link dropped, had
+no map and every ``km.*`` line answered ``notready`` until someone nudged it.
+
+The device here is one that never moves: polled once per interval, it NAKs
+every time, and the gateware is wired as the top level wires it -- a report of
+its own goes only into one of those NAKed polls, at most one per interval. So
+the second thing it shows is the two ends pacing each other: a press and a
+release typed together still reach the PC as two reports, and a drag's release
+comes after the last of its motion.
 """
 
 import subprocess
 from pathlib import Path
 
 import pytest
+from _cadence_bench import CadenceHarness
 from _descriptor_store_helpers import seed_descriptor
 from amaranth.sim import Simulator
-from test_click_hold_e2e import RelayLog
-from test_injection_e2e import IntegrationHarness, push_report, request_tx_byte, send_rx
+from test_injection_e2e import push_report, request_tx_byte, send_rx
 from test_mcu_compiled_map_e2e import HOST_WARNINGS, MCU_ROOT, _c_fixture_bytes, needs_cc
 
 BRIDGE_SOURCE = Path(__file__).with_name("_mcu_session_bridge.c")
@@ -42,6 +49,13 @@ BRIDGE_MODULES = (
 #: Simulated cycles per 125 us slot (7,500 on hardware). Room for the engine to
 #: walk a report and for one telemetry frame to be read out byte by byte.
 SLOT_CYCLES = 600
+
+#: The device's poll interval in slots, 1 ms: a 1 kHz High Speed mouse. Its
+#: poll leaves the host a little after the slot boundary and is NAKed a little
+#: after that.
+POLL_PERIOD_SLOTS = 8
+POLL_AT_CYCLE = 16
+NAK_AT_CYCLE = 40
 
 #: inj_phase_t, as the bridge prints it.
 PHASE_WAIT_REPORT = 3
@@ -114,31 +128,53 @@ def firmware(tmp_path: Path):
     process.close()
 
 
-class Slots(RelayLog):
-    """The plane's clock, relay and SPI link, with the firmware on the far end.
+class Slots:
+    """The bus around the plane, a slot at a time, with the firmware on the far end.
 
-    Start-of-frame and the hold clock tick every ``SLOT_CYCLES`` whatever else
-    is going on, as the scheduler and the slot counter do. ``reports`` (from
-    ``RelayLog``) is everything the plane handed the relay.
+    Owns the clock: the slot boundary (a scan tick and the hold clock) and the
+    still device's poll and NAK, on ``endpoint``, every ``POLL_PERIOD_SLOTS``.
+    ``reports`` is everything the plane handed the relay, with the slot it left
+    in. The helpers borrowed from the other end-to-end tests only use ``get``,
+    ``set`` and ``tick``, so they run unchanged against this.
     """
 
-    def __init__(self, ctx, harness, firmware: Firmware) -> None:
-        super().__init__(ctx, harness.plane)
+    def __init__(self, ctx, harness, firmware: Firmware, *, endpoint: int) -> None:
+        self._ctx = ctx
         self._harness = harness
+        self._plane = harness.plane
         self._firmware = firmware
+        self._endpoint = endpoint
         self._cycle = 0
+        self._current = bytearray()
+        self.reports: list[tuple[int, bytes]] = []
         self.phase = 0
         self.ready = False
         self.frames_to_fpga: list[int] = []
 
+    def get(self, signal):
+        return self._ctx.get(signal)
+
+    def set(self, signal, value) -> None:
+        self._ctx.set(signal, value)
+
     async def tick(self, domain: str = "usb") -> None:
-        plane = self._plane
-        boundary = self._cycle % SLOT_CYCLES == 0
-        if boundary:
-            self.set(plane.hold_clock, (self.get(plane.hold_clock) + 1) & 0xFFFF_FFFF)
-        self.set(plane.sof_tick, int(boundary))
+        harness, plane = self._harness, self._plane
+        slot, phase = divmod(self._cycle, SLOT_CYCLES)
+        if phase == 0:
+            self.set(plane.hold_clock, slot & 0xFFFF_FFFF)
+        self.set(harness.tick, int(phase == 0))
+        polled = slot % POLL_PERIOD_SLOTS == 0
+        self.set(harness.tracker.poll_endpoint, self._endpoint)
+        self.set(harness.tracker.poll_start, int(polled and phase == POLL_AT_CYCLE))
+        self.set(harness.tracker.poll_nak, int(polled and phase == NAK_AT_CYCLE))
+        relay = harness.relay
+        if self.get(relay.report_valid):
+            self._current.append(self.get(relay.report_data))
+            if self.get(relay.report_last):
+                self.reports.append((slot, bytes(self._current)))
+                self._current.clear()
         self._cycle += 1
-        await super().tick(domain)
+        await self._ctx.tick(domain)
 
     async def slot(self) -> None:
         """One slot: at most one frame each way, then on to the next boundary."""
@@ -179,19 +215,30 @@ class Slots(RelayLog):
             await self.slot()
         raise AssertionError(f"the session was still in phase {self.phase} after {within} slots")
 
+    async def until_idle(self, *, within: int = 400) -> None:
+        """Run until three poll intervals pass with no frame sent and no report out."""
+        quiet = 0
+        for _ in range(within):
+            before = (len(self.frames_to_fpga), len(self.reports))
+            await self.slot()
+            quiet = quiet + 1 if (len(self.frames_to_fpga), len(self.reports)) == before else 0
+            if quiet >= 3 * POLL_PERIOD_SLOTS:
+                return
+        raise AssertionError("the session never went quiet")
+
     async def link(self, up: bool) -> None:
         """Raise or drop mcu_ready, as both ends see it."""
         self.set(self._plane.link_ready, int(up))
         self._firmware.ask(f"L {int(up)}")
 
 
-def _run(bench, firmware: Firmware) -> None:
-    harness = IntegrationHarness()
+def _run(bench, firmware: Firmware, *, endpoint: int = MOUSE_ENDPOINT) -> None:
+    harness = CadenceHarness("nak")
     simulation = Simulator(harness)
     simulation.add_clock(1e-6, domain="usb")
 
     async def wrapped(raw_ctx) -> None:
-        slots = Slots(raw_ctx, harness, firmware)
+        slots = Slots(raw_ctx, harness, firmware, endpoint=endpoint)
         slots.set(harness.plane.tx_ready, 0)
         slots.set(harness.plane.session_active, 1)
         await bench(slots, harness)
@@ -231,10 +278,10 @@ def test_a_mouse_that_never_moves_is_commanded_after_enumeration_and_a_link_drop
         assert slots.get(plane.map_store.active_valid)
 
         assert firmware.console("km.move(5,-3)") == "km.move(5,-3)" + ACK
-        await slots.run(6)
+        await slots.until_idle()
         assert [report for _, report in slots.reports] == [bytes([0, 5, 0xFD])]
         assert firmware.console("km.left(1)") == "km.left(1)" + ACK
-        await slots.run(6)
+        await slots.until_idle()
         assert slots.reports[-1][1] == bytes([1, 0, 0])
 
         # The MCU link drops: the gateware discards the map and the firmware
@@ -249,7 +296,7 @@ def test_a_mouse_that_never_moves_is_commanded_after_enumeration_and_a_link_drop
 
         slots.reports.clear()
         assert firmware.console("km.right(1)") == "km.right(1)" + ACK
-        await slots.run(6)
+        await slots.until_idle()
         # The left button died with the old session; only the new press shows.
         assert [report for _, report in slots.reports] == [bytes([2, 0, 0])]
 
@@ -273,12 +320,12 @@ def test_a_pad_that_never_reports_is_commanded_after_enumeration(
         # Mouse commands are refused by what the pad IS, not by "not ready".
         assert firmware.console("km.move(1,1)") == "km.move(!nomouse)" + ACK
         assert firmware.console("pad.hat(2)") == "pad.hat(2)" + ACK
-        await slots.run(6)
+        await slots.until_idle()
         # Committed in the gateware, and nothing was synthesised for a pad.
         assert slots.get(plane.engine.held_mask) == 1 << 6
         assert slots.reports == []
 
-    _run(bench, firmware)
+    _run(bench, firmware, endpoint=PAD_ENDPOINT)
 
 
 @needs_cc
@@ -304,5 +351,68 @@ def test_an_image_that_does_not_name_the_endpoint_still_waits_for_a_report(
         await slots.until_ready()
         assert slots.phase == PHASE_INJECTING
         assert firmware.console("km.move(5,-3)") == "km.move(5,-3)" + ACK
+
+    _run(bench, firmware)
+
+
+@needs_cc
+def test_a_press_and_its_release_typed_together_reach_the_pc_as_a_click(
+    tmp_path: Path, firmware: Firmware
+) -> None:
+    """What the MAKCU client's ``click()`` sends: two lines with nothing between.
+
+    The firmware used to answer the second ``busy`` and never send it. Sent
+    blindly instead, both would reach the gateware inside one poll interval and
+    cancel before any report showed the press. The firmware holds the release
+    until the gateware's telemetry shows a report that carried the press.
+    """
+    descriptor = _c_fixture_bytes(tmp_path, "HID_FIXTURE_BOOT_MOUSE")
+
+    async def bench(slots: Slots, harness) -> None:
+        await _enumerate(
+            slots, harness, descriptor, interface=MOUSE_INTERFACE, endpoint=MOUSE_ENDPOINT
+        )
+        await slots.link(True)
+        await slots.until_ready()
+
+        assert firmware.console("km.left(1)") == "km.left(1)" + ACK
+        assert firmware.console("km.left(0)") == "km.left(0)" + ACK
+        await slots.until_idle()
+        assert [report for _, report in slots.reports] == [bytes([1, 0, 0]), bytes([0, 0, 0])]
+        (pressed_at, _), (released_at, _) = slots.reports
+        # Each took the place of a different NAKed poll: one report an interval.
+        assert released_at // POLL_PERIOD_SLOTS > pressed_at // POLL_PERIOD_SLOTS
+
+    _run(bench, firmware)
+
+
+@needs_cc
+def test_a_drag_typed_in_one_go_keeps_its_order_on_the_wire(
+    tmp_path: Path, firmware: Firmware
+) -> None:
+    """Press, move 200, release: all of the motion with the button down."""
+    descriptor = _c_fixture_bytes(tmp_path, "HID_FIXTURE_BOOT_MOUSE")
+
+    async def bench(slots: Slots, harness) -> None:
+        await _enumerate(
+            slots, harness, descriptor, interface=MOUSE_INTERFACE, endpoint=MOUSE_ENDPOINT
+        )
+        await slots.link(True)
+        await slots.until_ready()
+
+        assert firmware.console("km.left(1)") == "km.left(1)" + ACK
+        assert firmware.console("km.move(200,0)") == "km.move(200,0)" + ACK
+        assert firmware.console("km.left(0)") == "km.left(0)" + ACK
+        await slots.until_idle()
+
+        reports = [report for _, report in slots.reports]
+        held = [report for report in reports if report[0] & 1]
+        assert reports[0] == bytes([1, 0, 0]), "the press is shown before anything moves"
+        assert sum(report[1] for report in held) == 200
+        assert reports[-1] == bytes([0, 0, 0]), "the release comes last and carries no motion"
+        assert reports[len(held) :] == [bytes([0, 0, 0])]
+        # Never two reports in one of the device's poll intervals.
+        periods = [slot // POLL_PERIOD_SLOTS for slot, _ in slots.reports]
+        assert len(set(periods)) == len(periods)
 
     _run(bench, firmware)

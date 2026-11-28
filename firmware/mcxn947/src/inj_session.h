@@ -258,6 +258,18 @@ typedef struct {
     uint32_t commit_timeouts;
     // Uploads started from the descriptor alone, with no report to prompt them.
     uint32_t uploads_unprompted;
+    // Reports of the adopted layout seen in the FPGA's telemetry: what it
+    // handed the PC, the device's own and its stationary ones alike. Free
+    // running; the console paces its commands on it advancing. Telemetry is
+    // best effort, so this can undercount and nothing may wait on it for ever.
+    uint32_t layout_reports_seen;
+    // What the most recent of them showed, read with the layout: its buttons
+    // (button n in bit n-1) and whether any relative axis in it was non-zero.
+    // seen_known is false until one is seen, and whenever a mapped field lies
+    // past the bytes one fragment carries.
+    uint32_t seen_buttons;
+    bool seen_motion;
+    bool seen_known;
     // ABSOLUTE frames emitted by the hold timer (not counted in requests_sent).
     uint32_t absolute_releases;
 } inj_session_t;
@@ -380,6 +392,11 @@ static inline inj_phase_t inj_session_phase(const inj_session_t *s)
 // down or no verdict has landed, NONE on the NO_MOUSE verdict, else the
 // adopted layout's class.
 inj_device_class_t inj_session_device_class(const inj_session_t *s);
+
+// What the last observed report of the layout showed the PC; see seen_buttons.
+// False when that is not known. The console uses it to tell that a command it
+// sent has reached a report.
+bool inj_session_report_state(const inj_session_t *s, uint32_t *buttons, bool *motion);
 
 // The attached device is known to have nothing to inject into.
 static inline bool inj_session_no_mouse(const inj_session_t *s)

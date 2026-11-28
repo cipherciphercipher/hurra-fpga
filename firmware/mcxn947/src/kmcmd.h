@@ -90,6 +90,25 @@
 // ceiling 512.
 #define KMCMD_SEGMENTS_MAX 512u
 
+// Pacing, in link slots of 125 us (ops.slot_clock).
+//
+// The FPGA shows the PC one report per poll interval and adds up whatever
+// commands reach it in between, so two button edges inside one interval would
+// cancel before either was seen. A button edge is therefore held until a
+// report has been seen that left the FPGA after everything sent before it had
+// been taken in. A command staged in slot s is on the wire in s+1, staged by
+// the FPGA in s+2 and committed by s+3; a report seen here in slot r left the
+// FPGA no earlier than r-2. Six slots between the two covers that with one to
+// spare.
+#define KMCMD_EDGE_SETTLE_SLOTS 6u
+// Telemetry is best effort, so a report that never shows up must not hold the
+// queue for ever: after this long the next command goes anyway. 20 ms covers
+// two poll intervals of a 125 Hz mouse, the slowest rate mice commonly declare,
+// so by then the FPGA has had its opportunity to show what was sent. A device
+// that polls slower than 20 ms and whose telemetry is also lost can have two
+// edges fall into one report; nothing here can tell.
+#define KMCMD_PACE_TIMEOUT_SLOTS 160u
+
 // Injected button bits. Position matches MAKCU's documented button numbering
 // (1=left, 2=right, 3=middle, 4=side1, 5=side2) minus one, and is the mask the
 // sink passes to BUTTON_STATE / PHYSICAL_MASK.
@@ -216,6 +235,22 @@ typedef struct {
     // clock, and `km.click(b,n,ms)` with n > 1 is refused `noclock`.
     uint32_t (*slot_clock)(void *ctx);
 
+    // How many reports of the commanded layout the FPGA has been seen to hand
+    // the PC: a free-running count of its REPORT_FRAGMENT telemetry, the
+    // device's own reports and the FPGA's stationary ones alike. It paces
+    // what is sent (see KMCMD_EDGE_SETTLE_SLOTS). With this or slot_clock
+    // NULL nothing is paced and every command goes out as the sink takes it.
+    uint32_t (*reports_seen)(void *ctx);
+
+    // What the most recent of those reports showed: its buttons (button n in
+    // bit n-1, as kmcmd_button_t) and whether any relative axis in it was
+    // non-zero. With it a button edge is known to have been shown the moment
+    // a report carries it, and a step of motion the moment a report moves.
+    // False when the telemetry does not carry the layout's fields (they lie
+    // past the first bytes of a long report), and NULL when there is no such
+    // sink; pacing then falls back on KMCMD_EDGE_SETTLE_SLOTS alone.
+    bool (*report_state)(void *ctx, uint32_t *buttons, bool *motion);
+
     void *ctx;
 } kmcmd_ops_t;
 
@@ -261,17 +296,21 @@ kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size);
 // still said "locked" would ack the next identical setter without a frame.
 void kmcmd_set_link(bool up);
 
-// Drain one step of pending motion or one half of a pending click. Call from
-// the foreground loop beside console_flood_step(). Emits at most one sink call
-// per invocation -- an unbounded drain would starve link_poll() for the length
-// of a large move. Returns true if it emitted something.
+// Send whatever the queue owes next -- one step of a move, one button mask,
+// one lock mask or one half of a click -- if its pace allows (see
+// KMCMD_EDGE_SETTLE_SLOTS). Commands leave strictly in the order they were
+// asked for, so an entry waiting for its report holds back everything behind
+// it. Call from the foreground loop beside console_flood_step(). Emits at most
+// one sink call per invocation -- an unbounded drain would starve link_poll()
+// for the length of a large move. Returns true if it emitted something.
 bool kmcmd_step(void);
 
-// True while a move, scroll or click still has work left.
+// True while anything is still queued.
 bool kmcmd_pending(void);
 
-// Total undrained displacement across all four axes, in counts. kmcmd_pending()
-// cannot tell a budget that is draining from one that is stuck; this can.
+// Total undrained displacement across all four axes and every queued move, in
+// counts, saturating. kmcmd_pending() cannot tell a budget that is draining
+// from one that is stuck; this can.
 uint32_t kmcmd_pending_counts(void);
 
 // Commands accepted, commands refused, and sink calls the sink declined.

@@ -182,6 +182,18 @@ static uint32_t sink_slot_clock(void *ctx)
     return s_slots;
 }
 
+static uint32_t sink_reports_seen(void *ctx)
+{
+    (void)ctx;
+    return s_inj.layout_reports_seen;
+}
+
+static bool sink_report_state(void *ctx, uint32_t *buttons, bool *motion)
+{
+    (void)ctx;
+    return inj_session_report_state(&s_inj, buttons, motion);
+}
+
 static const kmcmd_ops_t s_ops = {
     .relative = sink_relative,
     .buttons = sink_buttons,
@@ -191,6 +203,8 @@ static const kmcmd_ops_t s_ops = {
     .ready = sink_ready,
     .device_class = sink_device_class,
     .slot_clock = sink_slot_clock,
+    .reports_seen = sink_reports_seen,
+    .report_state = sink_report_state,
     .ctx = NULL,
 };
 

@@ -58,6 +58,20 @@ static kmcmd_device_class_t g_device_class;
 // queue, so "not now" is a normal answer and must not be retried in a spin.
 static uint32_t g_refuse_after;
 
+// Every sink call that was taken, in order: 'R' relative, 'B' buttons,
+// 'P' physical mask. What reaches the FPGA is a sequence, and several cases
+// below are about nothing else.
+static char g_calls[SINK_MAX + 1];
+static uint32_t g_call_count;
+
+static void log_call(char kind)
+{
+    if (g_call_count < SINK_MAX) {
+        g_calls[g_call_count++] = kind;
+        g_calls[g_call_count] = '\0';
+    }
+}
+
 static bool sink_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_t pan)
 {
     (void)ctx;
@@ -65,6 +79,7 @@ static bool sink_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int1
         return false;
     }
     g_refuse_after--;
+    log_call('R');
     if (g_step_count < SINK_MAX) {
         g_steps[g_step_count++] = (step_t){dx, dy, wheel, pan};
     }
@@ -78,6 +93,7 @@ static bool sink_buttons(void *ctx, uint32_t mask, uint32_t hold_reports)
         return false;
     }
     g_refuse_after--;
+    log_call('B');
     if (g_mask_count < SINK_MAX) {
         g_mask_hold[g_mask_count] = hold_reports;
         g_mask_writes[g_mask_count++] = mask;
@@ -92,6 +108,7 @@ static bool sink_physical_mask(void *ctx, uint32_t mask, uint8_t axis_locks)
         return false;
     }
     g_refuse_after--;
+    log_call('P');
     if (g_physical_count < SINK_MAX) {
         g_physical_axis_locks[g_physical_count] = axis_locks;
         g_physical_masks[g_physical_count++] = mask;
@@ -147,6 +164,36 @@ static uint32_t sink_slot_clock(void *ctx)
     return g_slot_now;
 }
 
+// Reports of the commanded layout the FPGA has been seen to hand the PC.
+static uint32_t g_reports;
+
+static uint32_t sink_reports_seen(void *ctx)
+{
+    (void)ctx;
+    return g_reports;
+}
+
+// What the most recent of them showed, when the test says the sink can tell.
+static bool g_report_known;
+static uint32_t g_report_buttons;
+static bool g_report_motion;
+
+static bool sink_report_state(void *ctx, uint32_t *buttons, bool *motion)
+{
+    (void)ctx;
+    *buttons = g_report_buttons;
+    *motion = g_report_motion;
+    return g_report_known;
+}
+
+// One more report has reached the PC, showing these buttons and this much.
+static void report_seen(uint32_t buttons, bool motion)
+{
+    g_report_buttons = buttons;
+    g_report_motion = motion;
+    g_reports++;
+}
+
 static char g_reply[KMCMD_REPLY_MAX];
 
 static void setup(void)
@@ -168,6 +215,12 @@ static void setup(void)
     g_device_class = KMCMD_DEVICE_MOUSE;
     g_refuse_after = 0xFFFFFFFFu;
     g_slot_now = 1000u;
+    g_reports = 0u;
+    g_report_known = false;
+    g_report_buttons = 0u;
+    g_report_motion = false;
+    g_call_count = 0u;
+    g_calls[0] = '\0';
     memset(g_reply, 0, sizeof(g_reply));
 
     const kmcmd_ops_t ops = {
@@ -818,9 +871,10 @@ static void test_repeated_timed_click_gap_spans_the_slot_clock_wrap(void)
     assert(!kmcmd_pending());
 }
 
-// A move asked for while a repeated click is between presses must not wait out
-// the gap behind it.
-static void test_motion_drains_between_the_presses_of_a_repeated_click(void)
+// Commands leave in the order they were asked for, so a move asked for while a
+// repeated click is still running follows its last press and does not land in
+// the middle of the run.
+static void test_a_move_asked_for_during_a_repeated_click_follows_it(void)
 {
     setup();
     assert(line("km.click(1,2,20)") == KMCMD_HANDLED);
@@ -828,14 +882,17 @@ static void test_motion_drains_between_the_presses_of_a_repeated_click(void)
     assert(g_mask_count == 1u);
 
     assert(line("km.move(10,-3)") == KMCMD_HANDLED);
+    assert(!replied("!"));
     step_until_idle();
-    assert(g_step_count == 1u);
-    assert(g_steps[0].dx == 10 && g_steps[0].dy == -3);
+    assert(g_step_count == 0u);
     assert(g_mask_count == 1u);
 
     g_slot_now += 320u;
     step_until_idle();
     assert(g_mask_count == 2u);
+    assert(g_step_count == 1u);
+    assert(g_steps[0].dx == 10 && g_steps[0].dy == -3);
+    assert(!kmcmd_pending());
 }
 
 // Without the clock there is still no honest way to space the presses, and the
@@ -897,6 +954,339 @@ static void test_a_repeating_click_is_superseded_and_dropped_with_the_link(void)
     g_slot_now += 100000u;
     step_until_idle();
     assert(g_mask_count == 3u);
+}
+
+// --- order ---------------------------------------------------------------------
+
+// The MAKCU Python client's click() is a press line and a release line with
+// nothing between them, so both reach the console in one read. The release
+// used to find the sink's one slot still holding the press, was answered
+// `busy`, and was never sent: the button stayed down.
+static void test_a_release_right_behind_its_press_waits_and_goes_out(void)
+{
+    setup();
+    g_refuse_after = 1u;  // the sink's one slot: free once, then taken
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(1)\r\n>>>") == 0);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(0)\r\n>>>") == 0);
+    assert(g_mask_count == 1u && g_mask_writes[0] == KMCMD_BUTTON_LEFT);
+    assert(kmcmd_pending());
+
+    g_refuse_after = 0xFFFFFFFFu;  // the slot frees on the next link slot
+    step_until_idle();
+    assert(g_mask_count == 2u && g_mask_writes[1] == 0u);
+    assert(!kmcmd_pending());
+}
+
+// A drag is a press, ALL of a move, then the release. The release used to go
+// to the sink the moment it was typed, ahead of whatever was left of the move.
+static void test_a_release_follows_all_of_the_move_asked_for_before_it(void)
+{
+    setup();
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(line("km.move(300,0)") == KMCMD_HANDLED);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(!replied("!"));
+    step_until_idle();
+    // 300 counts are five steps of at most 64.
+    assert(strcmp(g_calls, "BRRRRRB") == 0);
+    assert(g_mask_writes[0] == KMCMD_BUTTON_LEFT && g_mask_writes[1] == 0u);
+    int32_t total = 0;
+    for (uint32_t i = 0u; i < g_step_count; ++i) {
+        total += g_steps[i].dx;
+    }
+    assert(total == 300);
+}
+
+// And motion asked for after an edge is a different move: it does not join
+// the one in front of that edge.
+static void test_moves_either_side_of_an_edge_stay_either_side(void)
+{
+    setup();
+    assert(line("km.move(10,0)") == KMCMD_HANDLED);
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(line("km.move(0,20)") == KMCMD_HANDLED);
+    assert(line("km.move(0,5)") == KMCMD_HANDLED);  // joins the move behind the press
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
+    assert(kmcmd_pending_counts() == 35u);
+    step_until_idle();
+    assert(strcmp(g_calls, "RBRP") == 0);
+    assert(g_steps[0].dx == 10 && g_steps[0].dy == 0);
+    assert(g_steps[1].dx == 0 && g_steps[1].dy == 25);
+}
+
+// `busy` now means one thing: thirty-two commands are already waiting. The
+// command is not taken, and nothing about the state it would have set changes.
+static void test_busy_is_only_a_full_queue(void)
+{
+    setup();
+    g_refuse_after = 0u;  // nothing drains
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        assert(line((i % 2u == 0u) ? "km.left(1)" : "km.left(0)") == KMCMD_HANDLED);
+        assert(!replied("!"));
+    }
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(!busy)\r\n>>>") == 0);
+    assert(line("km.left()") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(0)\r\n>>>") == 0);  // the 32nd edge released it
+    assert(line("km.move(1,1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.move(!busy)\r\n>>>") == 0);
+    assert(line("km.lock_ml(1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.lock_ml(!busy)\r\n>>>") == 0);
+    assert(line("km.lock_ml()") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.lock_ml(0)\r\n>>>") == 0);
+    assert(line("km.click(1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.click(!busy)\r\n>>>") == 0);
+
+    g_refuse_after = 0xFFFFFFFFu;
+    step_until_idle();
+    assert(g_mask_count == 32u && !kmcmd_pending());
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.left(1)\r\n>>>") == 0);
+}
+
+// A budget is a sum the host chooses the terms of. Two moves of INT32_MAX used
+// to overflow a signed int: undefined, and in practice a move the other way.
+static void test_a_move_budget_saturates_instead_of_wrapping(void)
+{
+    setup();
+    g_refuse_after = 0u;
+    assert(line("km.move(2147483647,-2147483647)") == KMCMD_HANDLED);
+    assert(line("km.move(2147483647,-2147483647)") == KMCMD_HANDLED);
+    assert(line("km.wheel(2147483647)") == KMCMD_HANDLED);
+    assert(line("km.wheel(2147483647)") == KMCMD_HANDLED);
+    assert(kmcmd_pending_counts() == 0xFFFFFFFFu);  // itself saturated: 3 x INT32_MAX
+    assert(line("km.wheel()") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.wheel(2147483647)\r\n>>>") == 0);
+    g_refuse_after = 1u;
+    assert(kmcmd_step());
+    assert(g_steps[0].dx == 64 && g_steps[0].dy == -64 && g_steps[0].wheel == 1);
+}
+
+// --- pace -----------------------------------------------------------------------
+
+// The production sink: it can say how many reports the FPGA has handed the PC.
+static void setup_paced(void)
+{
+    setup();
+    const kmcmd_ops_t ops = {
+        .relative = sink_relative,
+        .buttons = sink_buttons,
+        .physical_mask = sink_physical_mask,
+        .absolute = sink_absolute,
+        .absolute_hold = sink_absolute_hold,
+        .ready = sink_ready,
+        .device_class = sink_device_class,
+        .slot_clock = sink_slot_clock,
+        .reports_seen = sink_reports_seen,
+        .report_state = sink_report_state,
+        .ctx = NULL,
+    };
+    kmcmd_init(&ops);
+    kmcmd_set_mode(KMCMD_MODE_MAKCU);
+}
+
+// The FPGA shows the PC one report per poll interval and adds up what reaches
+// it in between, so a press and a release inside one interval cancel before
+// either is seen. The release is held until a report has gone out that left
+// the FPGA after the press was in.
+static void test_a_button_edge_waits_for_the_report_that_shows_the_last_one(void)
+{
+    setup_paced();
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(g_mask_count == 1u);  // nothing before it: at once
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(!replied("!"));
+    step_until_idle();
+    assert(g_mask_count == 1u);
+
+    // A report seen too soon left the FPGA before the press reached it.
+    g_slot_now += KMCMD_EDGE_SETTLE_SLOTS - 1u;
+    g_reports++;
+    step_until_idle();
+    assert(g_mask_count == 1u);
+
+    // One seen late enough shows the press: now the release.
+    g_slot_now += 1u;
+    g_reports++;
+    step_until_idle();
+    assert(g_mask_count == 2u && g_mask_writes[1] == 0u);
+    assert(!kmcmd_pending());
+}
+
+// Telemetry is best effort. With no report seen at all, the edge still goes,
+// once the FPGA has certainly had its opportunity.
+static void test_a_button_edge_goes_anyway_when_no_report_is_seen(void)
+{
+    setup_paced();
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    g_slot_now += KMCMD_PACE_TIMEOUT_SLOTS - 1u;
+    step_until_idle();
+    assert(g_mask_count == 1u);
+    g_slot_now += 1u;
+    step_until_idle();
+    assert(g_mask_count == 2u && g_mask_writes[1] == 0u);
+}
+
+// km.click(b) is the same two edges, and each of a run of clicks is too.
+static void test_each_half_of_a_click_gets_its_own_report(void)
+{
+    setup_paced();
+    assert(line("km.click(1,2)") == KMCMD_HANDLED);
+    for (uint32_t edge = 1u; edge <= 4u; ++edge) {
+        step_until_idle();
+        assert(g_mask_count == edge);
+        assert(g_mask_writes[edge - 1u] == ((edge % 2u == 1u) ? KMCMD_BUTTON_LEFT : 0u));
+        g_slot_now += KMCMD_EDGE_SETTLE_SLOTS;
+        g_reports++;
+    }
+    step_until_idle();
+    assert(g_mask_count == 4u && !kmcmd_pending());
+}
+
+// Motion goes a step per report: two steps in one report only add up, so any
+// report since the last step will do, however soon.
+static void test_motion_goes_one_step_per_report(void)
+{
+    setup_paced();
+    assert(line("km.move(150,0)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_step_count == 1u && g_steps[0].dx == 64);
+    g_reports++;
+    step_until_idle();
+    assert(g_step_count == 2u);
+    step_until_idle();
+    assert(g_step_count == 2u);  // not a third without another report
+    g_slot_now += KMCMD_PACE_TIMEOUT_SLOTS;  // or the timeout
+    step_until_idle();
+    assert(g_step_count == 3u && g_steps[2].dx == 22);
+    assert(!kmcmd_pending());
+}
+
+// The release of a drag waits for a report after the LAST step of its move,
+// so the PC has been shown all of the motion before the button comes up.
+static void test_a_drag_releases_after_its_last_step_was_shown(void)
+{
+    setup_paced();
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(line("km.move(100,0)") == KMCMD_HANDLED);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(strcmp(g_calls, "B") == 0);
+    g_reports++;  // shows the press, however soon: motion may start
+    step_until_idle();
+    assert(strcmp(g_calls, "BR") == 0);
+    g_reports++;
+    step_until_idle();
+    assert(strcmp(g_calls, "BRR") == 0);
+    g_reports++;  // too soon after the last step to have carried it
+    step_until_idle();
+    assert(strcmp(g_calls, "BRR") == 0);
+    g_slot_now += KMCMD_EDGE_SETTLE_SLOTS;
+    g_reports++;
+    step_until_idle();
+    assert(strcmp(g_calls, "BRRB") == 0);
+}
+
+// When the sink can say what a report showed, there is no need to wait and
+// see: a report with the button in its new state has shown the edge, however
+// soon it comes, and one without it has not, however many there are.
+static void test_a_report_that_shows_the_edge_releases_the_next_at_once(void)
+{
+    setup_paced();
+    g_report_known = true;
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(line("km.right(1)") == KMCMD_HANDLED);
+
+    // Two reports that left before the press reached the FPGA: left still up.
+    report_seen(0u, false);
+    step_until_idle();
+    g_slot_now += 1u;
+    report_seen(KMCMD_BUTTON_MIDDLE, false);  // another button is not this edge
+    step_until_idle();
+    assert(g_mask_count == 1u);
+
+    g_slot_now += 1u;
+    report_seen(KMCMD_BUTTON_LEFT, false);  // the press, two slots after it was sent
+    step_until_idle();
+    assert(g_mask_count == 2u && g_mask_writes[1] == 0u);
+
+    // The release is shown by a report with left up; the stale one before it,
+    // still showing left down, is not that report.
+    report_seen(KMCMD_BUTTON_LEFT, false);
+    step_until_idle();
+    assert(g_mask_count == 2u);
+    report_seen(0u, false);
+    step_until_idle();
+    assert(g_mask_count == 3u && g_mask_writes[2] == KMCMD_BUTTON_RIGHT);
+    assert(!kmcmd_pending());
+}
+
+// A button the user is holding never reads as released, so no report will
+// show an injected release of it. The timeout still lets the queue move on.
+static void test_an_edge_no_report_can_show_falls_back_on_the_timeout(void)
+{
+    setup_paced();
+    g_report_known = true;
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    report_seen(KMCMD_BUTTON_LEFT, false);
+    step_until_idle();
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(line("km.right(1)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_mask_count == 2u);  // the release went; the next edge waits on it
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        g_slot_now += 1u;
+        report_seen(KMCMD_BUTTON_LEFT, false);  // held down by hand
+        step_until_idle();
+    }
+    assert(g_mask_count == 2u);
+    g_slot_now += KMCMD_EDGE_SETTLE_SLOTS;  // a report this late carried it regardless
+    report_seen(KMCMD_BUTTON_LEFT, false);
+    step_until_idle();
+    assert(g_mask_count == 3u);
+}
+
+// The same for motion: a report that moved has carried the step, so the edge
+// behind a move need not wait out the settling time on a device lying still.
+static void test_a_report_that_moved_shows_the_step_behind_an_edge(void)
+{
+    setup_paced();
+    g_report_known = true;
+    assert(line("km.move(10,0)") == KMCMD_HANDLED);
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(strcmp(g_calls, "R") == 0);
+
+    report_seen(0u, false);  // one that left before the step was in: nothing moved
+    step_until_idle();
+    assert(strcmp(g_calls, "R") == 0);
+    g_slot_now += 1u;
+    report_seen(0u, true);
+    step_until_idle();
+    assert(strcmp(g_calls, "RB") == 0);
+}
+
+// Locks are not paced: the last one wins, and two in one report are simply
+// the second. Nor is anything after a link drop, which starts a new session.
+static void test_locks_and_a_new_session_are_not_paced(void)
+{
+    setup_paced();
+    assert(line("km.lock_ml(1)") == KMCMD_HANDLED);
+    assert(line("km.lock_mr(1)") == KMCMD_HANDLED);
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
+    assert(g_physical_count == 3u);
+
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(g_mask_count == 1u && kmcmd_pending());
+    kmcmd_set_link(false);
+    assert(!kmcmd_pending());
+    assert(line("km.right(1)") == KMCMD_HANDLED);
+    assert(g_mask_count == 2u);  // the first command of the new session: at once
 }
 
 static void test_click_rejects_an_unknown_button(void)
@@ -1101,7 +1491,7 @@ static void test_axis_lock_getters_answer_the_held_state(void)
     assert(g_physical_count == before + 1u);  // the one setter; queries emit nothing
 }
 
-static void test_axis_lock_rejects_a_bad_state_and_rolls_back_a_refusal(void)
+static void test_axis_lock_rejects_a_bad_state_and_waits_out_a_busy_sink(void)
 {
     setup();
     assert(line("km.lock_mx(2)") == KMCMD_HANDLED);
@@ -1110,19 +1500,31 @@ static void test_axis_lock_rejects_a_bad_state_and_rolls_back_a_refusal(void)
     assert(replied("badstate"));
     assert(g_physical_count == 0u);
 
-    // A refusing sink: the one-deep queue is busy. The mirror must not run
-    // ahead of the FPGA, so the next edit carries only what was really sent.
+    // A sink whose one slot still holds the last frame. The lock is not
+    // refused: it waits its turn and goes out when the slot frees, carrying
+    // the whole of both sets. The mirror says what WILL hold, and the next
+    // edit builds on it.
     line("km.lock_my(1)");
     g_refuse_after = 0u;
     assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
-    assert(replied("busy"));
+    assert(strcmp(g_reply, "km.lock_mx(1)\r\n>>>") == 0);
     assert(kmcmd_dropped() == 1u);
-    g_refuse_after = 0xFFFFFFFFu;
+    assert(g_physical_count == 1u && kmcmd_pending());
     assert(line("km.lock_mx()") == KMCMD_HANDLED);
-    assert(replied("km.lock_mx(0)"));
+    assert(replied("km.lock_mx(1)"));
     assert(line("km.lock_mw+(1)") == KMCMD_HANDLED);
-    assert(g_physical_axis_locks[g_physical_count - 1u] ==
-           (KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE | KMCMD_LOCK_WHEEL_POSITIVE));
+    assert(g_physical_count == 1u);
+
+    g_refuse_after = 0xFFFFFFFFu;
+    step_until_idle();
+    assert(!kmcmd_pending());
+    assert(g_physical_count == 3u);
+    assert(g_physical_axis_locks[1] ==
+           (KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE | KMCMD_LOCK_X_POSITIVE |
+            KMCMD_LOCK_X_NEGATIVE));
+    assert(g_physical_axis_locks[2] ==
+           (KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE | KMCMD_LOCK_X_POSITIVE |
+            KMCMD_LOCK_X_NEGATIVE | KMCMD_LOCK_WHEEL_POSITIVE));
 }
 
 // The same gates as every other km.* setter: a pad has no relative axes to
@@ -1661,10 +2063,24 @@ int main(void)
     test_click_hold_is_clamped_not_wrapped();
     test_repeated_timed_click_spaces_presses_on_the_slot_clock();
     test_repeated_timed_click_gap_spans_the_slot_clock_wrap();
-    test_motion_drains_between_the_presses_of_a_repeated_click();
+    test_a_move_asked_for_during_a_repeated_click_follows_it();
     test_repeated_timed_click_without_a_clock_is_refused();
     test_a_repeating_click_is_superseded_and_dropped_with_the_link();
     test_click_rejects_an_unknown_button();
+    test_a_release_right_behind_its_press_waits_and_goes_out();
+    test_a_release_follows_all_of_the_move_asked_for_before_it();
+    test_moves_either_side_of_an_edge_stay_either_side();
+    test_busy_is_only_a_full_queue();
+    test_a_move_budget_saturates_instead_of_wrapping();
+    test_a_button_edge_waits_for_the_report_that_shows_the_last_one();
+    test_a_button_edge_goes_anyway_when_no_report_is_seen();
+    test_each_half_of_a_click_gets_its_own_report();
+    test_motion_goes_one_step_per_report();
+    test_a_drag_releases_after_its_last_step_was_shown();
+    test_a_report_that_shows_the_edge_releases_the_next_at_once();
+    test_an_edge_no_report_can_show_falls_back_on_the_timeout();
+    test_a_report_that_moved_shows_the_step_behind_an_edge();
+    test_locks_and_a_new_session_are_not_paced();
 
     test_wheel_is_one_notch_per_step_but_keeps_the_total();
     test_pan_is_accepted();
@@ -1676,7 +2092,7 @@ int main(void)
     test_button_and_axis_locks_travel_together();
     test_unchanged_axis_lock_is_acked_without_a_frame();
     test_axis_lock_getters_answer_the_held_state();
-    test_axis_lock_rejects_a_bad_state_and_rolls_back_a_refusal();
+    test_axis_lock_rejects_a_bad_state_and_waits_out_a_busy_sink();
     test_axis_locks_obey_the_device_and_ready_gates();
     test_link_loss_clears_the_axis_locks();
     test_catch_is_refused();

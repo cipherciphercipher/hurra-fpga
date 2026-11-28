@@ -1722,6 +1722,84 @@ static void test_a_commit_timeout_is_retried_without_a_report(void)
     assert(generation == 2u);
 }
 
+// Every report of the layout the FPGA hands the PC is counted, in any phase,
+// and read: its buttons and whether it moved. The console paces on both.
+static void test_observed_reports_are_counted_and_read(void)
+{
+    inj_session_t s;
+    reach_injecting(&s);  // the boot mouse: [buttons, X, Y]
+    const uint32_t before = s.layout_reports_seen;
+    uint32_t buttons = 0xFFu;
+    bool motion = true;
+
+    inj_report_fragment_payload_t frag = boot_fragment();
+    frag.data[0] = 0x05u;  // left and middle
+    inj_session_observe_report(&s, &frag);
+    assert(s.layout_reports_seen == before + 1u);
+    assert(inj_session_report_state(&s, &buttons, &motion));
+    assert(buttons == 0x05u && !motion);
+
+    frag.data[0] = 0x00u;
+    frag.data[2] = 0xFDu;  // Y = -3
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_report_state(&s, &buttons, &motion));
+    assert(buttons == 0u && motion);
+    assert(s.layout_reports_seen == before + 2u);
+
+    // Another interface's report, a later slice, a stale generation: not ours.
+    inj_report_fragment_payload_t other = boot_fragment();
+    other.interface_number = 1u;
+    inj_session_observe_report(&s, &other);
+    other = boot_fragment();
+    other.offset = 17u;
+    inj_session_observe_report(&s, &other);
+    other = boot_fragment();
+    other.descriptor_generation = 9u;
+    inj_session_observe_report(&s, &other);
+    assert(s.layout_reports_seen == before + 2u);
+}
+
+// A report-ID mouse is read past its ID byte, and its buttons by number.
+static void test_observed_report_id_mouse_is_read_by_its_layout(void)
+{
+    inj_session_t s;
+    reach_injecting_id_mouse(&s);  // [ID 2, buttons, X lo, X hi, Y lo, Y hi, wheel, pan]
+    inj_report_fragment_payload_t frag = id_mouse_fragment(2u);
+    frag.data[1] = 0x12u;  // right and side2
+    uint32_t buttons = 0u;
+    bool motion = true;
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_report_state(&s, &buttons, &motion));
+    assert(buttons == 0x12u && !motion);
+
+    frag.data[1] = 0x00u;
+    frag.data[6] = 0x01u;  // one notch of wheel is motion too
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_report_state(&s, &buttons, &motion));
+    assert(buttons == 0u && motion);
+}
+
+// A field past the seventeen bytes a fragment carries cannot be read, and
+// the session says so rather than answering from bytes it does not have.
+static void test_a_report_longer_than_a_fragment_is_not_guessed_at(void)
+{
+    inj_session_t s;
+    reach_injecting(&s);
+    uint32_t buttons = 0u;
+    bool motion = false;
+    inj_report_fragment_payload_t frag = boot_fragment();
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_report_state(&s, &buttons, &motion));
+
+    s.layout.fields[0].bit_offset = (uint16_t)(8u * sizeof(frag.data));
+    inj_session_observe_report(&s, &frag);
+    assert(!inj_session_report_state(&s, &buttons, &motion));
+
+    // A new device starts from "not known" as well.
+    inj_session_observe_descriptor(&s, 4u, 0u, false);
+    assert(!inj_session_report_state(&s, &buttons, &motion));
+}
+
 // An endpoint number no interrupt endpoint can have is "not said".
 static void test_an_impossible_endpoint_number_is_not_believed(void)
 {
@@ -1778,6 +1856,9 @@ int main(void)
     test_a_rejected_map_is_retried_after_a_gap_and_not_for_ever();
     test_a_commit_timeout_is_retried_without_a_report();
     test_an_impossible_endpoint_number_is_not_believed();
+    test_observed_reports_are_counted_and_read();
+    test_observed_report_id_mouse_is_read_by_its_layout();
+    test_a_report_longer_than_a_fragment_is_not_guessed_at();
     test_wheel_on_a_wheelless_mouse_is_dropped();
     test_no_mouse_survives_a_link_bounce();
     test_no_mouse_verdict_dies_with_its_generation();

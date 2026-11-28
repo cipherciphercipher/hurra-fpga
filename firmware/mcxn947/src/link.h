@@ -221,6 +221,14 @@ uint8_t link_inject_device_class(void);
 // active generation matching). Leaving this state voids any queued budget.
 bool link_inject_ready(void);
 
+// How many reports of the commanded layout the FPGA's telemetry has shown it
+// handing the PC (inj_session_t.layout_reports_seen). kmcmd sends a motion
+// step per report and a button edge per report, because the FPGA shows the PC
+// one report per poll interval and adds up what arrives in between.
+uint32_t link_inject_reports_seen(void);
+// What the most recent of them showed: inj_session_report_state().
+bool link_inject_report_state(uint32_t *buttons, bool *motion);
+
 // The link's slot count as this side sees it: one tick per retired 125 us
 // slot, wrapping at 2^32. The FPGA times a click's hold on its own count of
 // the same slots, so an interval measured here in ticks is the same interval
