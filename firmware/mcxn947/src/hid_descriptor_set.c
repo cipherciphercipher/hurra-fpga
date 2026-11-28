@@ -24,6 +24,7 @@ static uint8_t slot_for(hid_descriptor_set_t *set, uint8_t iface)
         if ((set->used_mask & (1u << i)) == 0u) {
             hid_descriptor_reassembly_retarget(&set->slot[i], iface);
             set->slot_interface[i] = iface;
+            set->slot_endpoint[i] = 0u;  // the previous holder's is not this one's
             set->used_mask = (uint8_t)(set->used_mask | (1u << i));
             return i;
         }
@@ -57,6 +58,13 @@ hid_descriptor_set_push_t hid_descriptor_set_push(hid_descriptor_set_t *set,
     hid_descriptor_reassembly_t *slot = &set->slot[r.slot];
     const bool was_complete = hid_descriptor_reassembly_complete(slot);
     r.result = hid_descriptor_reassembly_push(slot, fragment);
+    if (r.result == HID_DESCRIPTOR_FRAGMENT_ACCEPTED ||
+        r.result == HID_DESCRIPTOR_FRAGMENT_COMPLETE) {
+        // Every fragment of one descriptor carries the same number. Taken only
+        // from a fragment the reassembler took, so a rejected one cannot
+        // re-address a descriptor it did not become part of.
+        set->slot_endpoint[r.slot] = fragment->endpoint_number;
+    }
     // Only the edge counts: the reassembler answers COMPLETE to every duplicate
     // of a complete descriptor, and the FPGA re-exports on every link-up.
     r.newly_complete = !was_complete && hid_descriptor_reassembly_complete(slot);
@@ -96,6 +104,7 @@ bool hid_descriptor_set_snapshot(const hid_descriptor_set_t *set, uint8_t slot,
     }
     out->slot = slot;
     out->interface_number = set->slot_interface[slot];
+    out->endpoint_number = set->slot_endpoint[slot];
     out->generation = hid_descriptor_reassembly_generation(r);
     out->revision = r->revision;
     out->bytes = hid_descriptor_reassembly_data(r);

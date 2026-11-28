@@ -10,6 +10,9 @@
 //   WAIT_LINK -> WAIT_DESCRIPTOR -> WAIT_REPORT -> SEND_BEGIN/ENTRY/COMMIT
 //             -> WAIT_COMMIT -> INJECTING
 //
+// (WAIT_REPORT keeps its name: it is still where the session waits when the
+// FPGA has not named the endpoint, and between retries.)
+//
 // The map is COMPILED from the device's own report descriptor, never assumed.
 // Enumeration accepts any HID device, and a fixed boot-mouse map laid over a
 // keyboard types keys, over a game pad moves a stick, and over a report-ID or
@@ -18,8 +21,22 @@
 // an interface inside a Generic Desktop / Mouse application ever gets a map. A
 // device with none ends in NO_MOUSE, which kmcmd reports as `nomouse`.
 //
-// Addressing the descriptor cannot supply -- the endpoint, and the length the
-// device actually sends -- is learned from the first matching REPORT_FRAGMENT.
+// A map is addressed by interface, endpoint and report length. The report
+// descriptor gives the interface and a length; the endpoint comes with the
+// descriptor too, in DESCRIPTOR_FRAGMENT.endpoint_number, which the FPGA fills
+// from the configuration descriptor it captured. With all three in hand the
+// map is uploaded at once -- WAIT_REPORT lasts one slot -- so a device that is
+// lying still is commanded as readily as one that is moving, straight after
+// enumeration and again after a link drop.
+//
+// The first report of the layout is still listened for, because it is the
+// only evidence of the length the device actually SENDS. If that differs from
+// the descriptor's figure and still reaches every mapped field, the map is
+// uploaded again with the real length; if it cannot reach them the layout is
+// wrong for the device and the session stops commanding it. An FPGA image that
+// predates the endpoint field sends 0 there, and the session then waits for
+// the first report to learn both, exactly as it always did.
+//
 // Everything here is portable and MMIO-free; link.c calls inj_session_fill_tx()
 // when it would otherwise stage an IDLE slot, and feeds observed telemetry in
 // through the observe_* entry points.
@@ -49,6 +66,18 @@
 // slots (~0.5 s). It normally answers within a few slots; a lost status frame
 // would otherwise park the session in WAIT_COMMIT until the link dropped.
 #define INJ_SESSION_COMMIT_TIMEOUT_SLOTS 4096u
+
+// How long to wait, in retired slots (~100 ms), before uploading again on our
+// own after a rejected or unanswered map. A report of the layout arriving
+// sooner starts the retry at once, as it always did.
+#define INJ_SESSION_RETRY_SLOTS 800u
+
+// Uploads the session will start without a report to prompt them, per device
+// and per link-up. A map the FPGA rejects for what it says is rejected again
+// every time, and retrying it for ever is traffic with no purpose; a lost
+// MAP_STATUS is rare and needs one retry. Reports still prompt uploads after
+// the budget is spent.
+#define INJ_SESSION_UNPROMPTED_UPLOADS 8u
 
 // Steady injected deltas, added to every targeted report's X/Y. The bench demo
 // opts into a slow up-and-left drift; production defaults to no unsolicited
@@ -95,7 +124,7 @@ typedef enum {
     INJ_PHASE_WAIT_LINK = 0,   // Transport down; nothing to send.
     INJ_PHASE_WAIT_DESCRIPTOR, // Up; no mouse layout offered yet, verdict pending.
     INJ_PHASE_NO_MOUSE,        // Every completed descriptor judged; none injectable.
-    INJ_PHASE_WAIT_REPORT,     // Layout adopted; waiting for one of its reports.
+    INJ_PHASE_WAIT_REPORT,     // Layout adopted; no upload in flight (see fill_tx).
     INJ_PHASE_SEND_BEGIN,      // Next fill emits MAP_BEGIN.
     INJ_PHASE_SEND_ENTRY,      // Next fill emits the entry at entry_cursor.
     INJ_PHASE_SEND_COMMIT,     // Next fill emits MAP_COMMIT.
@@ -127,10 +156,22 @@ typedef struct {
     bool no_mouse_verdict;  // NO_MOUSE was reached this generation; kept across link drops
 
     // Addressing of the target report: the interface the layout came from, and
-    // the endpoint its report was seen on (the descriptor does not say). The
-    // report ID is the layout's.
+    // its endpoint -- as the FPGA named it beside the descriptor, or as a
+    // report was seen on it, which wins. 0 is "not known": no endpoint 0 ever
+    // carries a report. The report ID is the layout's.
     uint8_t interface_number;
     uint8_t endpoint_number;
+    // The report length the map cites: the descriptor's figure until a report
+    // of the layout says what the device really sends (length_confirmed).
+    uint8_t report_length;
+    bool length_confirmed;
+    // The device's reports cannot reach the layout's fields. No upload is
+    // started unprompted while this stands; an acceptable report clears it.
+    bool length_conflict;
+    // Slots to let pass before an unprompted (re)upload, and how many of
+    // those this device has had since the link came up.
+    uint16_t upload_wait_slots;
+    uint8_t unprompted_uploads;
 
     // The map being uploaded, built once per attempt (and its CRC with it).
     inj_map_entry_payload_t entries[HID_LAYOUT_MAX_FIELDS];
@@ -215,6 +256,8 @@ typedef struct {
     uint32_t button_drops;
     // MAP_COMMITs abandoned for want of a MAP_STATUS.
     uint32_t commit_timeouts;
+    // Uploads started from the descriptor alone, with no report to prompt them.
+    uint32_t uploads_unprompted;
     // ABSOLUTE frames emitted by the hold timer (not counted in requests_sent).
     uint32_t absolute_releases;
 } inj_session_t;
@@ -248,11 +291,13 @@ void inj_session_sync_descriptors(inj_session_t *s, uint16_t generation, uint8_t
 
 // The foreground's verdict on one slot's compiled descriptor, which belongs to
 // interface `interface_number`; call it with the retirement ISR masked.
-// `layout` is NULL for "not injectable"; otherwise its device_class (MOUSE or
-// PAD) is adopted with it. A verdict for any generation but the current one is
-// stale and ignored.
+// `endpoint_number` is the interrupt-IN endpoint the FPGA named for that
+// interface (1..15), or 0 when it did not. `layout` is NULL for "not
+// injectable"; otherwise its device_class (MOUSE or PAD) is adopted with it. A
+// verdict for any generation but the current one is stale and ignored.
 void inj_session_offer_layout(inj_session_t *s, uint16_t generation, uint8_t slot,
-                              uint8_t interface_number, const hid_layout_t *layout);
+                              uint8_t interface_number, uint8_t endpoint_number,
+                              const hid_layout_t *layout);
 
 // Stage the next TX slot. Returns true and writes a command frame into `slot`
 // when the session has one to send this slot; returns false when the caller

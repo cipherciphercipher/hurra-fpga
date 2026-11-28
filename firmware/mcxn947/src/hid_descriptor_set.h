@@ -35,6 +35,9 @@ typedef struct {
     hid_descriptor_reassembly_t slot[INJ_MAX_INTERFACES];
     // The interface number slot i holds, where bit i of used_mask is set.
     uint8_t slot_interface[INJ_MAX_INTERFACES];
+    // The interrupt-IN endpoint the FPGA named for that interface, from the
+    // last fragment the slot took; 0 when the FPGA did not say.
+    uint8_t slot_endpoint[INJ_MAX_INTERFACES];
     uint8_t used_mask;
     uint16_t generation;
     bool have_generation;
@@ -55,6 +58,7 @@ typedef struct {
 typedef struct {
     uint8_t slot;
     uint8_t interface_number;
+    uint8_t endpoint_number;  // as DESCRIPTOR_FRAGMENT carried it; 0 = not said
     uint16_t generation;
     uint16_t revision;
     const uint8_t *bytes;

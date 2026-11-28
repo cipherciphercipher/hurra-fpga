@@ -801,8 +801,10 @@ static void link_descriptor_service(void)
 
     was_enabled = link_retire_irq_mask();
     if (hid_descriptor_set_snapshot_valid(&s_descset, &snap)) {
+        // With the endpoint the FPGA named beside the descriptor, the session
+        // uploads the map on the next slot instead of waiting for a report.
         inj_session_offer_layout(&s_inj, snap.generation, snap.slot, snap.interface_number,
-                                 injectable ? &s_compiled : NULL);
+                                 snap.endpoint_number, injectable ? &s_compiled : NULL);
 
         // The panel shows the first descriptor of a generation, unless an
         // injectable one turns up later -- that is the one injection is

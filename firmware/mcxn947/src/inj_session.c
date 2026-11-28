@@ -32,6 +32,8 @@ static void begin_upload(inj_session_t *s, uint8_t endpoint_number, uint8_t repo
         s->map_generation = 1u;
     }
     s->endpoint_number = endpoint_number;
+    s->report_length = report_length;
+    s->upload_wait_slots = 0u;
 
     const inj_map_target_t target = {
         .descriptor_generation = s->descriptor_generation,
@@ -86,6 +88,12 @@ static void forget_device(inj_session_t *s, uint16_t generation)
     memset(&s->layout, 0, sizeof(s->layout));
     s->have_layout = false;
     s->device_class = (uint8_t)INJ_DEVICE_CLASS_UNKNOWN;
+    s->endpoint_number = 0u;
+    s->report_length = 0u;
+    s->length_confirmed = false;
+    s->length_conflict = false;
+    s->upload_wait_slots = 0u;
+    s->unprompted_uploads = 0u;
     s->abs_release_slots = 0u;
     s->complete_mask = 0u;
     s->judged_mask = 0u;
@@ -148,6 +156,11 @@ void inj_session_set_link(inj_session_t *s, bool up)
         // timer goes with it: the FPGA's held state is gone.
         s->req_pending = INJ_SESSION_REQ_NONE;
         s->abs_release_slots = 0u;
+        // What was learned about the device's addressing is kept with the
+        // layout, so the map goes straight back up when the link returns. The
+        // retry pacing belongs to the session that just ended.
+        s->upload_wait_slots = 0u;
+        s->unprompted_uploads = 0u;
         return;
     }
     if (s->phase == INJ_PHASE_WAIT_LINK) {
@@ -180,7 +193,8 @@ void inj_session_sync_descriptors(inj_session_t *s, uint16_t generation, uint8_t
 }
 
 void inj_session_offer_layout(inj_session_t *s, uint16_t generation, uint8_t slot,
-                              uint8_t interface_number, const hid_layout_t *layout)
+                              uint8_t interface_number, uint8_t endpoint_number,
+                              const hid_layout_t *layout)
 {
     if (!is_current_generation(s, generation) || slot >= INJ_MAX_INTERFACES) {
         return;  // a verdict on a device that is gone
@@ -199,7 +213,18 @@ void inj_session_offer_layout(inj_session_t *s, uint16_t generation, uint8_t slo
         s->device_class = (uint8_t)INJ_DEVICE_CLASS_PAD;
     }
     s->interface_number = interface_number;
+    // Only 1..15 can be an interrupt endpoint; anything else is "not said",
+    // and the first report supplies it instead.
+    s->endpoint_number = (endpoint_number >= 1u && endpoint_number <= 15u) ? endpoint_number : 0u;
+    s->report_length = layout->report_length;
+    s->length_confirmed = false;
+    s->length_conflict = false;
+    s->upload_wait_slots = 0u;
+    s->unprompted_uploads = 0u;
     if (s->phase == INJ_PHASE_WAIT_DESCRIPTOR || s->phase == INJ_PHASE_NO_MOUSE) {
+        // fill_tx starts the upload from here on the next slot when the
+        // endpoint is known; the CRC it costs then runs in the ISR, not here
+        // with the ISR masked.
         s->phase = INJ_PHASE_WAIT_REPORT;
     }
 }
@@ -215,11 +240,25 @@ static bool is_layout_report(const inj_session_t *s, const inj_report_fragment_p
     return s->layout.report_id == 0u || frag->data[0] == s->layout.report_id;
 }
 
+// A map is in flight or committed: the phases a first report can correct.
+static bool map_in_hand(const inj_session_t *s)
+{
+    return s->phase == INJ_PHASE_SEND_BEGIN || s->phase == INJ_PHASE_SEND_ENTRY ||
+           s->phase == INJ_PHASE_SEND_COMMIT || s->phase == INJ_PHASE_WAIT_COMMIT ||
+           s->phase == INJ_PHASE_INJECTING;
+}
+
 void inj_session_observe_report(inj_session_t *s, const inj_report_fragment_payload_t *frag)
 {
+    // A report matters twice: while waiting it prompts the upload, and the
+    // first one after an upload from the descriptor alone confirms or corrects
+    // what that upload assumed. Once a report has spoken for the length, later
+    // ones change nothing -- the first decided, as it always has.
+    const bool waiting = s->phase == INJ_PHASE_WAIT_REPORT;
+    const bool unconfirmed = map_in_hand(s) && !s->length_confirmed;
     // A report of any other generation is stale, or a new device's arriving
     // ahead of its descriptors; either way it is not the layout's report.
-    if (s->phase != INJ_PHASE_WAIT_REPORT ||
+    if ((!waiting && !unconfirmed) || !s->have_layout ||
         !is_current_generation(s, frag->descriptor_generation) || !is_layout_report(s, frag)) {
         return;
     }
@@ -227,15 +266,41 @@ void inj_session_observe_report(inj_session_t *s, const inj_report_fragment_payl
     // The FPGA applies a layout only to a report of exactly its length, so the
     // map must carry what the device SENDS. Adopt a different length when it
     // still reaches every mapped field; otherwise the layout is wrong for this
-    // device and uploading it would only commit a map that never applies.
-    uint16_t length = frag->total;
-    if (length != s->layout.report_length) {
-        if (length < s->layout.min_report_length || length > INJ_MAX_REPORT_BYTES) {
-            s->length_conflicts++;
-            return;
+    // device, and a map for it would be one that never applies -- or, on a
+    // device lying still, one whose stationary reports are a length the device
+    // never sends.
+    const uint16_t length = frag->total;
+    if (length != s->layout.report_length &&
+        (length < s->layout.min_report_length || length > INJ_MAX_REPORT_BYTES)) {
+        s->length_conflicts++;
+        s->length_conflict = true;
+        if (!waiting) {
+            // Stop commanding the map that went up on the descriptor's word.
+            // The FPGA keeps it, inert: no report of this device matches its
+            // length, and nothing more is sent that could be acked through a
+            // synthesised one. kmcmd sees INJECTING end and answers `notready`.
+            s->req_pending = INJ_SESSION_REQ_NONE;
+            s->abs_release_slots = 0u;
+            s->phase = INJ_PHASE_WAIT_REPORT;
         }
+        return;
+    }
+
+    const bool same_map = !waiting && length == s->report_length &&
+                          frag->endpoint_number == s->endpoint_number;
+    s->length_confirmed = true;
+    s->length_conflict = false;
+    if (same_map) {
+        return;  // the upload already says exactly this
+    }
+    if (length != s->layout.report_length) {
         s->length_overrides++;
     }
+    // Replaces a map in hand: a new generation, so a late answer for the one
+    // it supersedes is recognisably stale, and a request queued against the
+    // old map's state is void.
+    s->req_pending = INJ_SESSION_REQ_NONE;
+    s->abs_release_slots = 0u;
     begin_upload(s, frag->endpoint_number, (uint8_t)length);
 }
 
@@ -255,7 +320,10 @@ void inj_session_observe_map_status(inj_session_t *s, const inj_map_status_paylo
     } else if (status->status == INJ_MAP_STATUS_STATUS_REJECTED ||
                status->status == INJ_MAP_STATUS_STATUS_ABORTED) {
         s->map_rejections++;
-        s->phase = INJ_PHASE_WAIT_REPORT;  // retry on the next report, new generation
+        // Retry with a new generation: on the next report, or on our own
+        // after the retry gap when the addressing is already known.
+        s->upload_wait_slots = (uint16_t)INJ_SESSION_RETRY_SLOTS;
+        s->phase = INJ_PHASE_WAIT_REPORT;
     }
     // CANDIDATE_ACCEPTED is an intermediate begin/entry ack: keep waiting.
 }
@@ -561,8 +629,31 @@ void inj_session_set_drift(inj_session_t *s, int16_t x, int16_t y)
     s->pace_counter = 0u;
 }
 
+// With the layout's endpoint known there is nothing to wait for a report FOR:
+// start the upload ourselves, so a device lying still gets its map. Called
+// once per retired slot while in WAIT_REPORT. Held back while a retry gap is
+// running, once this device has had its budget of unprompted attempts, and
+// while its reports are known not to fit the layout.
+static void start_unprompted_upload(inj_session_t *s)
+{
+    if (!s->have_layout || s->endpoint_number == 0u || s->length_conflict ||
+        s->unprompted_uploads >= INJ_SESSION_UNPROMPTED_UPLOADS) {
+        return;
+    }
+    if (s->upload_wait_slots != 0u) {
+        s->upload_wait_slots--;
+        return;
+    }
+    s->unprompted_uploads++;
+    s->uploads_unprompted++;
+    begin_upload(s, s->endpoint_number, s->report_length);
+}
+
 bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
 {
+    if (s->phase == INJ_PHASE_WAIT_REPORT) {
+        start_unprompted_upload(s);  // may move straight to SEND_BEGIN
+    }
     switch (s->phase) {
     case INJ_PHASE_WAIT_DESCRIPTOR:
         settle_step(s);
@@ -595,12 +686,13 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
     }
     case INJ_PHASE_WAIT_COMMIT:
         // The FPGA answers within a few slots. A lost MAP_STATUS would park the
-        // session here until the link dropped; give up and retry on the next
-        // report with a fresh map generation, so a late answer for this one is
-        // recognisably stale.
+        // session here until the link dropped; give up and retry with a fresh
+        // map generation, so a late answer for this one is recognisably stale
+        // -- on the next report, or unprompted after the retry gap.
         s->commit_wait_slots++;
         if (s->commit_wait_slots >= INJ_SESSION_COMMIT_TIMEOUT_SLOTS) {
             s->commit_timeouts++;
+            s->upload_wait_slots = (uint16_t)INJ_SESSION_RETRY_SLOTS;
             s->phase = INJ_PHASE_WAIT_REPORT;
         }
         return false;
@@ -741,7 +833,7 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
         return true;
     }
     default:
-        // WAIT_LINK / NO_MOUSE / WAIT_REPORT: idle.
+        // WAIT_LINK / NO_MOUSE, and WAIT_REPORT when no upload could start.
         return false;
     }
 }

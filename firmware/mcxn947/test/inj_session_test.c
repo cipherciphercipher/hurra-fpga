@@ -67,11 +67,23 @@ static hid_mouse_layout_t compiled(const uint8_t *descriptor, size_t length)
 // What link.c does when descriptor-set slot `slot`, holding interface `iface`
 // of generation `gen`, completes and the foreground compiles it: one
 // completion edge, then the verdict.
+//
+// The endpoint is 0 here -- "the FPGA did not say", which is what an image
+// older than DESCRIPTOR_FRAGMENT.endpoint_number sends -- so these cases keep
+// exercising the session that learns its addressing from the first report.
+// deliver_addressed() is the current gateware's case.
 static void deliver_in_slot(inj_session_t *s, uint16_t gen, uint8_t slot, uint8_t iface,
                             const hid_mouse_layout_t *l)
 {
     inj_session_observe_descriptor(s, gen, slot, true);
-    inj_session_offer_layout(s, gen, slot, iface, l);
+    inj_session_offer_layout(s, gen, slot, iface, 0u, l);
+}
+
+static void deliver_addressed(inj_session_t *s, uint16_t gen, uint8_t iface, uint8_t endpoint,
+                              const hid_mouse_layout_t *l)
+{
+    inj_session_observe_descriptor(s, gen, iface, true);
+    inj_session_offer_layout(s, gen, iface, iface, endpoint, l);
 }
 
 // The common case: interfaces numbered from 0 claim the slot of the same index.
@@ -801,7 +813,7 @@ static void test_new_generation_drops_everything(void)
 
     const hid_mouse_layout_t mouse =
         compiled(HID_FIXTURE_BOOT_MOUSE, sizeof(HID_FIXTURE_BOOT_MOUSE));
-    inj_session_offer_layout(&s, 3u, 0u, 0u, &mouse);  // stale: generation 3
+    inj_session_offer_layout(&s, 3u, 0u, 0u, 0u, &mouse);  // stale: generation 3
     assert(inj_session_phase(&s) == INJ_PHASE_WAIT_DESCRIPTOR);
     deliver(&s, 4u, 0u, &mouse);
     assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
@@ -1410,6 +1422,323 @@ static void test_device_class_follows_the_verdict(void)
     assert(inj_session_device_class(&m) == INJ_DEVICE_CLASS_MOUSE);
 }
 
+// --- upload from the descriptor alone ------------------------------------------
+//
+// The gateware names each interface's endpoint in DESCRIPTOR_FRAGMENT, so the
+// session has the whole of a map's addressing as soon as the layout compiles.
+
+// The boot mouse on interface 0, with the FPGA saying it reports on endpoint 1.
+static void offer_addressed_boot_mouse(inj_session_t *s)
+{
+    const hid_mouse_layout_t layout =
+        compiled(HID_FIXTURE_BOOT_MOUSE, sizeof(HID_FIXTURE_BOOT_MOUSE));
+    deliver_addressed(s, 3u, 0u, 1u, &layout);
+}
+
+static void commit_accepted(inj_session_t *s, uint16_t map_generation)
+{
+    inj_map_status_payload_t ok = commit_status(map_generation, INJ_MAP_STATUS_STATUS_COMMIT_ACCEPTED);
+    inj_session_observe_map_status(s, &ok);
+}
+
+// The entries of the upload now going out, drained through its COMMIT.
+static inj_map_entry_payload_t drain_upload_first_entry(inj_session_t *s, uint16_t *generation)
+{
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(s, &type, p);
+    assert(type == INJ_TYPE_MAP_BEGIN);
+    inj_map_begin_payload_t begin;
+    memcpy(&begin, p, sizeof(begin));
+    *generation = begin.map_generation;
+    (void)next_frame(s, &type, p);
+    assert(type == INJ_TYPE_MAP_ENTRY);
+    inj_map_entry_payload_t entry;
+    memcpy(&entry, p, sizeof(entry));
+    do {
+        (void)next_frame(s, &type, p);
+    } while (type != INJ_TYPE_MAP_COMMIT);
+    return entry;
+}
+
+// The point of the endpoint field: a mouse that has not moved since it was
+// plugged in gets its map, and takes a command, without ever sending a report.
+// Waiting for the first report, this session sat in WAIT_REPORT and kmcmd
+// answered `notready` until someone nudged the mouse.
+static void test_a_named_endpoint_uploads_without_a_report(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    assert(!inj_session_request_relative(&s, 1, 0, 0, 0));  // no map yet
+
+    run_upload(&s);  // BEGIN on the very next slot; entries cite endpoint 1, length 3
+    assert(s.uploads_unprompted == 1u);
+    commit_accepted(&s, 1u);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
+
+    assert(inj_session_request_relative(&s, 5, -3, 0, 0));
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, p);
+    assert(type == INJ_TYPE_RELATIVE);
+    inj_relative_payload_t rel;
+    memcpy(&rel, p, sizeof(rel));
+    assert(rel.interface_number == 0u && rel.endpoint_number == 1u);
+    assert(rel.x == 5 && rel.y == -3);
+}
+
+// The same after the link drops and comes back: the FPGA lost the map with
+// the session, and the device has still not moved.
+static void test_a_named_endpoint_uploads_again_after_a_link_drop(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    run_upload(&s);
+    commit_accepted(&s, 1u);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
+
+    inj_session_set_link(&s, false);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_LINK);
+    assert_idle(&s);
+    inj_session_set_link(&s, true);
+
+    uint16_t generation = 0u;
+    const inj_map_entry_payload_t entry = drain_upload_first_entry(&s, &generation);
+    assert(generation == 2u);  // a fresh map, not the one the FPGA dropped
+    assert(entry.endpoint_number == 1u && entry.report_length == 3u);
+    commit_accepted(&s, 2u);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
+    assert(s.uploads_unprompted == 2u);
+    assert(inj_session_request_buttons(&s, 0x1u, 0u));
+}
+
+// A pad is addressed the same way, and its map is still NATIVE_ONLY.
+static void test_a_named_endpoint_uploads_a_pad_map_without_a_report(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    hid_layout_t layout;
+    assert(hid_pad_compile(HID_FIXTURE_GAMEPAD_DS4_SHAPED, sizeof(HID_FIXTURE_GAMEPAD_DS4_SHAPED),
+                           &layout) == HID_PAD_OK);
+    deliver_addressed(&s, 3u, 3u, 4u, &layout);
+
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, p);
+    assert(type == INJ_TYPE_MAP_BEGIN);
+    inj_map_begin_payload_t begin;
+    memcpy(&begin, p, sizeof(begin));
+    assert(begin.flags == INJ_MAP_FLAG_NATIVE_ONLY);
+    (void)next_frame(&s, &type, p);
+    inj_map_entry_payload_t entry;
+    memcpy(&entry, p, sizeof(entry));
+    assert(entry.interface_number == 3u && entry.endpoint_number == 4u);
+    assert(entry.report_length == layout.report_length);
+}
+
+// The first report is still the only evidence of the length the device SENDS.
+// One that matches the descriptor confirms the map and changes nothing.
+static void test_a_first_report_of_the_declared_length_confirms_the_map(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    run_upload(&s);
+    commit_accepted(&s, 1u);
+
+    inj_report_fragment_payload_t frag = boot_fragment();
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
+    assert(s.length_confirmed && s.length_overrides == 0u && s.map_generation == 1u);
+    assert_idle(&s);
+}
+
+// One that is longer, and still reaches every field, replaces the map with one
+// that cites the real length: the FPGA binds a layout only to a report of
+// exactly its length, so the descriptor's figure would never have applied.
+// Later reports change nothing more.
+static void test_a_first_report_of_another_length_replaces_the_map(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    run_upload(&s);
+    commit_accepted(&s, 1u);
+    assert(inj_session_request_relative(&s, 1, 1, 0, 0));  // queued against map 1
+
+    inj_report_fragment_payload_t longer = boot_fragment();
+    longer.total = 4u;
+    inj_session_observe_report(&s, &longer);
+    assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN);
+    assert(s.length_overrides == 1u);
+    assert(!inj_session_pending_request(&s));  // void with the map it was queued against
+
+    uint16_t generation = 0u;
+    const inj_map_entry_payload_t entry = drain_upload_first_entry(&s, &generation);
+    assert(generation == 2u && entry.report_length == 4u && entry.endpoint_number == 1u);
+    commit_accepted(&s, 2u);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
+
+    inj_report_fragment_payload_t other = boot_fragment();
+    other.total = 5u;
+    inj_session_observe_report(&s, &other);  // the first report decided
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING && s.map_generation == 2u);
+    assert(s.length_overrides == 1u);
+}
+
+// The same correction while the first upload is still on its way out.
+static void test_a_first_report_mid_upload_restarts_it_with_the_real_length(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, p);  // BEGIN of map 1
+    (void)next_frame(&s, &type, p);  // its first ENTRY
+
+    inj_report_fragment_payload_t longer = boot_fragment();
+    longer.total = 4u;
+    inj_session_observe_report(&s, &longer);
+    uint16_t generation = 0u;
+    const inj_map_entry_payload_t entry = drain_upload_first_entry(&s, &generation);
+    assert(generation == 2u && entry.report_length == 4u);
+
+    // The answer the FPGA may still give for the abandoned map 1 is stale.
+    commit_accepted(&s, 1u);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_COMMIT);
+    commit_accepted(&s, 2u);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
+}
+
+// A report seen on another endpoint than the FPGA named is the device's word,
+// and the device's word wins.
+static void test_a_first_report_on_another_endpoint_replaces_the_map(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    run_upload(&s);
+    commit_accepted(&s, 1u);
+
+    inj_report_fragment_payload_t frag = boot_fragment();
+    frag.endpoint_number = 2u;
+    inj_session_observe_report(&s, &frag);
+    uint16_t generation = 0u;
+    const inj_map_entry_payload_t entry = drain_upload_first_entry(&s, &generation);
+    assert(generation == 2u && entry.endpoint_number == 2u && entry.report_length == 3u);
+    assert(s.length_overrides == 0u);
+}
+
+// A report too short to reach the mapped fields means the layout is wrong for
+// this device. The session stops commanding the map it sent on the
+// descriptor's word and does not send another until a report fits.
+static void test_a_first_report_too_short_for_the_layout_stops_the_session(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    run_upload(&s);
+    commit_accepted(&s, 1u);
+    assert(inj_session_request_relative(&s, 1, 1, 0, 0));
+
+    inj_report_fragment_payload_t shorter = boot_fragment();
+    shorter.total = 2u;
+    inj_session_observe_report(&s, &shorter);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+    assert(s.length_conflicts == 1u);
+    assert(!inj_session_pending_request(&s));
+    assert(!inj_session_request_relative(&s, 1, 1, 0, 0));
+    tick(&s, 4u * INJ_SESSION_RETRY_SLOTS);  // and no upload of its own
+    assert(s.map_generation == 1u);
+
+    // A report that does fit prompts the upload, as one always has.
+    inj_report_fragment_payload_t good = boot_fragment();
+    inj_session_observe_report(&s, &good);
+    assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN && s.map_generation == 2u);
+}
+
+// A rejected map is retried on the session's own initiative once the retry gap
+// has passed -- there may never be a report to prompt it -- and a map that
+// keeps being rejected is not retried for ever.
+static void test_a_rejected_map_is_retried_after_a_gap_and_not_for_ever(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+
+    for (uint16_t attempt = 1u; attempt <= INJ_SESSION_UNPROMPTED_UPLOADS; ++attempt) {
+        uint16_t generation = 0u;
+        (void)drain_upload_first_entry(&s, &generation);
+        assert(generation == attempt);
+        inj_map_status_payload_t bad = commit_status(attempt, INJ_MAP_STATUS_STATUS_REJECTED);
+        inj_session_observe_map_status(&s, &bad);
+        assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+        if (attempt < INJ_SESSION_UNPROMPTED_UPLOADS) {
+            tick(&s, INJ_SESSION_RETRY_SLOTS);  // the gap: nothing goes out
+        }
+    }
+    assert(s.map_rejections == INJ_SESSION_UNPROMPTED_UPLOADS);
+    assert(s.uploads_unprompted == INJ_SESSION_UNPROMPTED_UPLOADS);
+    tick(&s, 4u * INJ_SESSION_RETRY_SLOTS);  // the budget is spent
+    assert(s.map_generation == INJ_SESSION_UNPROMPTED_UPLOADS);
+
+    // A report still prompts one, and a link drop gives the budget back.
+    inj_report_fragment_payload_t frag = boot_fragment();
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN);
+    inj_session_set_link(&s, false);
+    inj_session_set_link(&s, true);
+    uint16_t generation = 0u;
+    (void)drain_upload_first_entry(&s, &generation);
+    assert(generation == INJ_SESSION_UNPROMPTED_UPLOADS + 2u);
+}
+
+// A MAP_STATUS that never comes: the commit times out, and after the retry gap
+// the session uploads again without waiting for a report.
+static void test_a_commit_timeout_is_retried_without_a_report(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_addressed_boot_mouse(&s);
+    run_upload(&s);
+    tick(&s, INJ_SESSION_COMMIT_TIMEOUT_SLOTS);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT && s.commit_timeouts == 1u);
+    tick(&s, INJ_SESSION_RETRY_SLOTS);
+    uint16_t generation = 0u;
+    (void)drain_upload_first_entry(&s, &generation);
+    assert(generation == 2u);
+}
+
+// An endpoint number no interrupt endpoint can have is "not said".
+static void test_an_impossible_endpoint_number_is_not_believed(void)
+{
+    const hid_mouse_layout_t layout =
+        compiled(HID_FIXTURE_BOOT_MOUSE, sizeof(HID_FIXTURE_BOOT_MOUSE));
+    static const uint8_t impossible[] = {0u, 16u, 0x81u, 0xFFu};
+    for (uint32_t i = 0u; i < sizeof(impossible); ++i) {
+        inj_session_t s;
+        inj_session_init(&s);
+        inj_session_set_link(&s, true);
+        deliver_addressed(&s, 3u, 0u, impossible[i], &layout);
+        tick(&s, 2u * INJ_SESSION_RETRY_SLOTS);
+        assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+        assert(s.uploads_unprompted == 0u);
+    }
+}
+
 int main(void)
 {
     test_full_lifecycle();
@@ -1438,6 +1767,17 @@ int main(void)
     test_new_generation_drops_everything();
     test_report_id_mouse_is_addressed_by_its_id();
     test_report_length_override_and_conflict();
+    test_a_named_endpoint_uploads_without_a_report();
+    test_a_named_endpoint_uploads_again_after_a_link_drop();
+    test_a_named_endpoint_uploads_a_pad_map_without_a_report();
+    test_a_first_report_of_the_declared_length_confirms_the_map();
+    test_a_first_report_of_another_length_replaces_the_map();
+    test_a_first_report_mid_upload_restarts_it_with_the_real_length();
+    test_a_first_report_on_another_endpoint_replaces_the_map();
+    test_a_first_report_too_short_for_the_layout_stops_the_session();
+    test_a_rejected_map_is_retried_after_a_gap_and_not_for_ever();
+    test_a_commit_timeout_is_retried_without_a_report();
+    test_an_impossible_endpoint_number_is_not_believed();
     test_wheel_on_a_wheelless_mouse_is_dropped();
     test_no_mouse_survives_a_link_bounce();
     test_no_mouse_verdict_dies_with_its_generation();

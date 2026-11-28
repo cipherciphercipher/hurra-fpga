@@ -155,9 +155,13 @@ The `hurra> ` prompt follows every line in both modes. Replies use the command's
 `km.echo(1)` restores them. Refusals always print. A reply, or silence in `kmbox` mode, means
 the MCU accepted the command. Nothing on the link reports whether the PC saw the result.
 
-The MCU uploads the map after the device's first report, so move the mouse or press something
-on the pad once after plugging it in, and again after any link drop. Until then, and with
-nothing attached, motion and button commands answer `notready`. Once the descriptors are
+The MCU uploads the map as soon as it has compiled the device's report descriptor, so commands
+work on a mouse that has not moved, or a pad nobody has touched, since it was plugged in, and
+again after a link drop. If the device's first report then turns out longer than its descriptor
+said, the map is uploaded once more with the real length. For the moment those uploads take,
+and with nothing attached, motion and button commands answer `notready`. A Cynthion bitstream
+older than this firmware does not send the endpoint number with the descriptor; against one,
+the MCU waits for the device's first report as it used to, so move the mouse once. Once the descriptors are
 compiled, `km.*` on a gamepad answers `nomouse` and `pad.*` on a mouse answers `nopad`, whether
 or not the device has reported yet. A keyboard, or any device with neither layout, answers
 `nomouse` to `km.*` and `nopad` to `pad.*`. `km.version()`, `km.echo()` and the no-argument getters

@@ -250,8 +250,43 @@ static void test_complete_mask_and_redirty(void)
     assert(set.dirty_mask == 1u);
 }
 
+// Every fragment of a descriptor names the endpoint its interface reports on,
+// and the snapshot hands that to the session. A fragment the reassembler
+// refuses re-addresses nothing, and the next device's slot does not inherit
+// the last device's number.
+static void test_the_snapshot_carries_the_endpoint_the_fragments_named(void)
+{
+    static hid_descriptor_set_t set;
+    hid_descriptor_set_init(&set);
+    inj_descriptor_fragment_payload_t f = fragment(1u, 2u, DESCRIPTOR_B, 20u, 0u);
+    f.endpoint_number = 3u;
+    (void)hid_descriptor_set_push(&set, &f);
+    f = fragment(1u, 2u, DESCRIPTOR_B, 20u, 18u);
+    f.endpoint_number = 3u;
+    assert(hid_descriptor_set_push(&set, &f).newly_complete);
+
+    hid_descriptor_snapshot_t snap;
+    assert(hid_descriptor_set_snapshot(&set, 0u, &snap));
+    assert(snap.interface_number == 2u && snap.endpoint_number == 3u);
+
+    uint8_t conflicting[20];
+    memcpy(conflicting, DESCRIPTOR_B, sizeof(conflicting));
+    conflicting[1] ^= 0xFFu;
+    f = fragment(1u, 2u, conflicting, 20u, 0u);
+    f.endpoint_number = 9u;
+    assert(hid_descriptor_set_push(&set, &f).result == HID_DESCRIPTOR_FRAGMENT_ERR_CONFLICT);
+    assert(hid_descriptor_set_snapshot(&set, 0u, &snap) && snap.endpoint_number == 3u);
+
+    // A new device, exported by an image that predates the field: it says 0.
+    (void)push(&set, 2u, 5u, DESCRIPTOR_B, 20u, 0u);
+    (void)push(&set, 2u, 5u, DESCRIPTOR_B, 20u, 18u);
+    assert(hid_descriptor_set_snapshot(&set, 0u, &snap));
+    assert(snap.interface_number == 5u && snap.endpoint_number == 0u);
+}
+
 int main(void)
 {
+    test_the_snapshot_carries_the_endpoint_the_fragments_named();
     test_interfaces_complete_independently();
     test_any_four_interface_numbers_fit();
     test_high_interface_numbers_claim_a_slot();
