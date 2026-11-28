@@ -100,6 +100,10 @@ typedef struct {
     int32_t wheel;
     int32_t pan;
     int32_t cap;         // MOVE: per-axis step; KMCMD_STEP_MAX unless segments asked finer
+    // MOVE: x and y as they stood when the budget was last added to. The steps
+    // walk the straight line from there to the end; see take_along_line().
+    int32_t line_x;
+    int32_t line_y;
 } work_t;
 
 static work_t s_work[WORK_QUEUE_DEPTH];
@@ -650,6 +654,55 @@ static const char *sink_blocked(bool required_op_present, bool wants_pad)
     return NULL;
 }
 
+static int16_t take(int32_t *budget, int32_t cap);
+
+// One step of a move along the straight line it was given, at most `cap` on
+// either axis. The wider axis takes the cap, as it always did. The other is
+// put where the line says it should be once the wider one has what is left to
+// go -- worked out from the whole line every time, so the rounding of one step
+// is never carried into the next, and after every step the cursor is within
+// half a count of the line.
+//
+// Taking `cap` from both axes instead, as this used to, spent the shorter one
+// first: a move of (100,50) ran diagonally to (50,50) and then sideways.
+static void take_along_line(work_t *move, int32_t cap, int16_t *dx, int16_t *dy)
+{
+    const bool x_wide = abs32(move->line_x) >= abs32(move->line_y);
+    int32_t *const wide = x_wide ? &move->x : &move->y;
+    int32_t *const narrow = x_wide ? &move->y : &move->x;
+    const int32_t wide_line = abs32(x_wide ? move->line_x : move->line_y);
+    const int32_t narrow_line = abs32(x_wide ? move->line_y : move->line_x);
+    const int32_t wide_left = abs32(*wide);
+    const int32_t narrow_left = abs32(*narrow);
+
+    int32_t wide_step = 0;
+    int32_t narrow_step = 0;
+    if (wide_left == 0 || wide_left > wide_line || narrow_left > narrow_line) {
+        // Not on a line this entry knows (it has none, or is past its end):
+        // spend what there is, as much as a report carries.
+        wide_step = (wide_left > cap) ? cap : wide_left;
+        narrow_step = (narrow_left > cap) ? cap : narrow_left;
+    } else {
+        wide_step = (wide_left > cap) ? cap : wide_left;
+        const int32_t wide_after = wide_left - wide_step;
+        const int64_t scaled = ((int64_t)narrow_line * (int64_t)wide_after) + (int64_t)(wide_line / 2);
+        const int32_t narrow_after = (int32_t)(scaled / (int64_t)wide_line);
+        narrow_step = narrow_left - narrow_after;
+        if (narrow_step < 0) {
+            narrow_step = 0;
+        } else if (narrow_step > cap) {
+            narrow_step = cap;
+        }
+    }
+
+    const int32_t wide_signed = (*wide < 0) ? -wide_step : wide_step;
+    const int32_t narrow_signed = (*narrow < 0) ? -narrow_step : narrow_step;
+    *wide -= wide_signed;
+    *narrow -= narrow_signed;
+    *dx = (int16_t)(x_wide ? wide_signed : narrow_signed);
+    *dy = (int16_t)(x_wide ? narrow_signed : wide_signed);
+}
+
 static int16_t take(int32_t *budget, int32_t cap)
 {
     int32_t step = *budget;
@@ -940,6 +993,10 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
 
     move->x = add_saturating(move->x, args[0]);
     move->y = add_saturating(move->y, args[1]);
+    // The line to walk starts where the cursor is now, with whatever an
+    // earlier move still owed added in, and ends where both leave it.
+    move->line_x = move->x;
+    move->line_y = move->y;
 
     // MAKCU's optional segment count. Honoured as a MINIMUM number of steps:
     // it may subdivide further than the field bound requires but never
@@ -1630,8 +1687,9 @@ static bool step_move(work_t *move)
     // now" is routine and must cost nothing.
     const work_t saved = *move;
 
-    const int16_t dx = take(&move->x, cap);
-    const int16_t dy = take(&move->y, cap);
+    int16_t dx = 0;
+    int16_t dy = 0;
+    take_along_line(move, cap, &dx, &dy);
     // One notch per step. MAKCU documents the wheel as clamped to a single step
     // per command because Windows rejects a multi-step scroll, so the clamp is
     // on the STEP; the remainder stays queued and the total a host asked for

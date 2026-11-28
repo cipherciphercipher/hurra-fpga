@@ -223,7 +223,7 @@ telemetry; should none arrive, it moves on after 20 ms.
 
 | Command | Effect |
 |---|---|
-| `km.move(dx,dy)`, `km.move(dx,dy,n)` | Adds `dx` and `dy` counts, at most 64 per axis per report, in at least `n` steps (up to 512) if given. Bezier control points after `n` are accepted and ignored. |
+| `km.move(dx,dy)`, `km.move(dx,dy,n)` | Adds `dx` and `dy` counts along the straight line between the two, at most 64 per axis per report, in at least `n` steps (up to 512) if given. A move shorter than `n` counts takes one count a step. Bezier control points after `n` are accepted and ignored: the path stays straight. |
 | `km.left(s)`, and `right`, `middle`, `side1`, `side2` | `1` presses and `0` releases. `2` also releases, without sending a report of its own. With no argument, answers the injected state in `makcu` mode. `ms1` and `ms2` are other names for `side1` and `side2`. |
 | `km.click(b)`, `km.click(b,n)` | Clicks button `b` once, or `n` times. Buttons are 1 left, 2 right, 3 middle, 4 side1, 5 side2. |
 | `km.click(b,n,ms)` | Clicks `b` `n` times, each press held `ms` milliseconds with `ms` between a release and the next press. The Cynthion times every hold itself, in 125 µs link slots, so it lasts what was asked whether the mouse is moving or still and whatever its report rate; the release goes out with the mouse's next report, or in one the Cynthion sends itself when there is none. The MCU spaces the presses on the same slot count. A hold shorter than the mouse's report period cannot reach the PC as separate clicks. |

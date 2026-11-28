@@ -599,6 +599,53 @@ static void test_the_widest_move_in_segments_does_not_overflow(void)
     assert(g_steps[0].dx == KMCMD_STEP_MAX && g_steps[0].dy == -KMCMD_STEP_MAX);
 }
 
+// A move is walked along the straight line to its end, whether it is split
+// by a segment count or by the 64 counts a report can carry. After every step
+// the cursor is within half a count of that line. It used to take the step
+// cap from both axes at once, so (100,50) ran diagonally to (50,50) and then
+// sideways -- 22 counts off the line it was asked for.
+static void test_a_move_walks_the_straight_line(void)
+{
+    static const struct {
+        const char *line;
+        int32_t dx;
+        int32_t dy;
+    } cases[] = {
+        {"km.move(100,50,10)", 100, 50},
+        {"km.move(300,100)", 300, 100},
+        {"km.move(-33,100,10)", -33, 100},
+        {"km.move(1000,-7)", 1000, -7},
+        {"km.move(5,400,512)", 5, 400},
+        {"km.move(300,73,512)", 300, 73},
+        {"km.move(-64,64)", -64, 64},
+        {"km.move(0,-200,7)", 0, -200},
+    };
+    for (uint32_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        setup();
+        assert(line(cases[i].line) == KMCMD_HANDLED);
+        drain();
+        int32_t x = 0;
+        int32_t y = 0;
+        const int32_t dx = cases[i].dx;
+        const int32_t dy = cases[i].dy;
+        const int32_t wide = (dx < 0) ? -dx : dx;
+        const int32_t tall = (dy < 0) ? -dy : dy;
+        const int32_t longer = (wide > tall) ? wide : tall;
+        for (uint32_t step = 0u; step < g_step_count; ++step) {
+            x += g_steps[step].dx;
+            y += g_steps[step].dy;
+            // The cross product of (end) and (here), over the longer side of
+            // the move, is how far `here` is from the line along the shorter
+            // axis. Half a count, doubled to stay in whole numbers.
+            const int32_t cross = 2 * ((x * dy) - (y * dx));
+            assert(cross <= longer && cross >= -longer);
+            assert(g_steps[step].dx <= KMCMD_STEP_MAX && g_steps[step].dx >= -KMCMD_STEP_MAX);
+            assert(g_steps[step].dy <= KMCMD_STEP_MAX && g_steps[step].dy >= -KMCMD_STEP_MAX);
+        }
+        assert(x == dx && y == dy);
+    }
+}
+
 // Bezier control points are accepted (a real MAKCU host sends them) but the
 // path is not curved: we have no cursor position to curve around, and the
 // contract has no way to express one. Accepting the arguments and walking a
@@ -2277,6 +2324,7 @@ int main(void)
     test_step_emits_at_most_one_relative_per_call();
     test_small_move_is_one_step();
     test_segments_subdivide();
+    test_a_move_walks_the_straight_line();
     test_a_segment_count_is_a_minimum();
     test_the_widest_move_in_segments_does_not_overflow();
     test_bezier_arguments_are_accepted_as_a_straight_line();
