@@ -178,6 +178,50 @@ def test_exact_multiple_ends_with_a_zlp_when_the_host_asks_for_more(mps: int) ->
     )
 
 
+#: Longer than one packet at every legal bMaxPacketSize0, and an exact multiple
+#: of each: a product string of 63 UTF-16 code units.
+STRING_128 = bytes([128, 3]) + bytes(0x20 + (i % 0x5F) for i in range(126))
+
+
+@pytest.mark.parametrize("mps", [16, 32, 64])
+def test_a_128_byte_string_descriptor_is_served_whole_then_a_zlp(mps: int) -> None:
+    """A string longer than 64 bytes is not cut short and not refused.
+
+    The clone serves strings from what the host captured, up to the 255 bytes
+    a string descriptor can be, so a 128-byte one is full packets and then
+    the zero-length packet that ends an exact multiple [USB2.0 5.5.3] -- two
+    64-byte packets at a bMaxPacketSize0 of 64.
+    """
+
+    async def bench(ctx, bus, dut) -> None:
+        packets = await control_in_packets(
+            ctx, bus, setup_bytes=_get_descriptor(0x0302, 0xFF, 0x0409), mps=mps
+        )
+        assert_packets(packets, sizes=[mps] * (128 // mps) + [0], data=STRING_128)
+
+    _run(
+        bench,
+        descriptors=[(1, 0, 0, _device_descriptor(mps)), (3, 2, 0x0409, STRING_128)],
+        mps=mps,
+    )
+
+
+def test_a_string_read_with_its_own_length_needs_no_zlp() -> None:
+    """The host that asks for exactly 128 bytes gets exactly two packets."""
+
+    async def bench(ctx, bus, dut) -> None:
+        packets = await control_in_packets(
+            ctx, bus, setup_bytes=_get_descriptor(0x0302, 128, 0x0409), mps=64
+        )
+        assert_packets(packets, sizes=[64, 64], data=STRING_128)
+
+    _run(
+        bench,
+        descriptors=[(1, 0, 0, _device_descriptor(64)), (3, 2, 0x0409, STRING_128)],
+        mps=64,
+    )
+
+
 def test_descriptor_zlp_is_sent_once_not_repeated() -> None:
     """LUNA's transmitter never raises ``ready`` for a ZLP.
 
