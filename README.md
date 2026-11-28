@@ -60,6 +60,25 @@ third line shows what the build will find; if `YOSYS` is set, the build uses tha
 of the one on `PATH`. The Makefile stops if `LUNA_PLATFORM` is unset. The bitstream lands in
 `build/hurra-cynthion.bit`, and it exists only if timing passed.
 
+### Without OSS CAD Suite
+
+The same three tools are published as pip wheels (YoWASP, WebAssembly builds that run on
+Windows, macOS and Linux alike), and the `yowasp` extra pins the versions this design has been
+placed and routed with. Wherever a native tool is missing, the build uses its YoWASP twin; a
+native tool on `PATH`, or one named in `YOSYS`, `NEXTPNR_ECP5` or `ECPPACK`, always wins. On
+Windows, from PowerShell and with no `make`:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\python -m pip install -e ".[yowasp]"
+$env:LUNA_PLATFORM = "cynthion.gateware.platform:CynthionPlatformRev1D4"
+.venv\Scripts\python -m hurra_cynthion.gateware --output build\hurra-cynthion.bit
+```
+
+Synthesis, placement and routing take about five minutes this way. The seed sweep in
+`docker/` was run with the native tools only; with the pinned YoWASP wheels the pinned seed
+closes timing, and other seeds have not been tried.
+
 ## Flash
 
 ```sh

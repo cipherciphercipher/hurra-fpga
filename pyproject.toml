@@ -22,6 +22,12 @@ dev = [
     "pytest==9.0.1",
     "ruff==0.8.1",
 ]
+# The FPGA toolchain as pip wheels (WebAssembly builds of yosys, nextpnr-ecp5
+# and ecppack), for building the bitstream where OSS CAD Suite is not installed.
+yowasp = [
+    "yowasp-yosys==0.71.0.0.post1285",
+    "yowasp-nextpnr-ecp5==0.11.1.0.post826",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hurra_cynthion"]

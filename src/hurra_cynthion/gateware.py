@@ -4,6 +4,7 @@
 # ruff: noqa: SIM117
 
 import argparse
+import sys
 from pathlib import Path
 
 from amaranth import Elaboratable, Module, Mux, Signal
@@ -13,7 +14,7 @@ from amaranth.lib import io
 from amaranth.lib.cdc import FFSynchronizer
 from luna.gateware.interface.ulpi import UTMITranslator
 
-from .build_env import apply_build_environment
+from .build_env import apply_build_environment, select_pip_toolchain
 from .debug_block import DebugRegisterBlock
 from .debug_regs import report_injection_register_map
 from .descriptor_export import DescriptorExportEngine
@@ -1266,3 +1267,11 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    #
+    # First, though: where a native tool is missing and its pip-installed
+    # YoWASP build is there, point the build at that, so the version guard
+    # below checks the yosys that will actually run.
+    selected = select_pip_toolchain()
+    if selected:
+        tools = ", ".join(selected.values())
+        print(f"hurra-cynthion: using pip-installed {tools} (no native build)", file=sys.stderr)

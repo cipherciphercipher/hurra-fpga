@@ -25,7 +25,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import MutableMapping
+from pathlib import Path
 
 NEXTPNR_OPTS_VAR = "AMARANTH_nextpnr_opts"
 
@@ -528,3 +530,49 @@ def apply_build_environment(
     target[NEXTPNR_OPTS_VAR] = composed
     target.update(DETERMINISM_VARS)
     return composed
+
+
+#: Native tool -> (the variable the generated build script reads its name from,
+#: the YoWASP entry point that stands in for it). YoWASP ships the same yosys,
+#: nextpnr and Trellis as WebAssembly inside pip wheels, so the bitstream can be
+#: built where no FPGA toolchain is installed, Windows included:
+#: ``pip install -e ".[yowasp]"``.
+PIP_TOOLCHAIN = {
+    "yosys": ("YOSYS", "yowasp-yosys"),
+    "nextpnr-ecp5": ("NEXTPNR_ECP5", "yowasp-nextpnr-ecp5"),
+    "ecppack": ("ECPPACK", "yowasp-ecppack"),
+}
+
+
+def select_pip_toolchain(
+    env: MutableMapping[str, str] | None = None, *, scripts_dir: str | Path | None = None
+) -> dict[str, str]:
+    """Fall back to the pip-installed YoWASP tools for each native tool that is absent.
+
+    An explicit choice always wins: a tool whose variable is already set is
+    left alone, and so is a native tool found on ``PATH``. Only when neither
+    exists, and the YoWASP equivalent is installed, is the variable set to it.
+    Returns ``{variable: tool}`` for what was selected, so the build can say so.
+
+    pip puts the entry points beside the interpreter, and a virtualenv that was
+    never activated (``.venv/Scripts/python -m hurra_cynthion.gateware``, the
+    usual way on Windows) does not have that directory on ``PATH``. It is added
+    then, and the tool is still named bare: the generated Windows script tests
+    each variable unquoted (``if [!YOSYS!] equ [""]``), so an absolute path
+    with a space in it would not survive.
+    """
+    target = os.environ if env is None else env
+    scripts = str(Path(sys.executable).parent if scripts_dir is None else scripts_dir)
+    path = target.get("PATH", "")
+    selected: dict[str, str] = {}
+    for native, (variable, fallback) in PIP_TOOLCHAIN.items():
+        if target.get(variable) or shutil.which(native, path=path):
+            continue
+        if shutil.which(fallback, path=path) is None:
+            if shutil.which(fallback, path=scripts) is None:
+                continue
+            path = f"{scripts}{os.pathsep}{path}" if path else scripts
+            target["PATH"] = path
+        target[variable] = fallback
+        selected[variable] = fallback
+    return selected

@@ -4,6 +4,7 @@ Pure Python. No hardware, no toolchain, no build.
 """
 
 import os
+import sys
 
 import pytest
 
@@ -11,6 +12,7 @@ from hurra_cynthion.build_env import (
     DETERMINISM_VARS,
     MINIMUM_YOSYS_VERSION,
     NEXTPNR_OPTS_VAR,
+    PIP_TOOLCHAIN,
     REQUIRED_NEXTPNR_FLAG,
     REQUIRED_NEXTPNR_OPTS,
     apply_build_environment,
@@ -19,6 +21,7 @@ from hurra_cynthion.build_env import (
     require_nextpnr_opts,
     require_yosys_version,
     resolve_yosys_executable,
+    select_pip_toolchain,
 )
 
 
@@ -213,3 +216,118 @@ def test_resolve_yosys_returns_none_when_nothing_is_installed(monkeypatch):
     monkeypatch.delenv("YOSYS", raising=False)
     monkeypatch.setattr("shutil.which", lambda name: None)
     assert resolve_yosys_executable() is None
+
+
+# --- The pip-installed toolchain ---------------------------------------------
+#
+# Real (empty) executables in temporary directories rather than a patched
+# shutil.which: what is under test is the lookup order itself.
+
+
+def _install(directory, *names):
+    """Create a findable executable per name: ``name.exe`` on Windows, +x elsewhere."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        tool = directory / (f"{name}.exe" if sys.platform == "win32" else name)
+        tool.write_bytes(b"")
+        tool.chmod(0o755)
+    return str(directory)
+
+
+YOWASP_TOOLS = [fallback for _variable, fallback in PIP_TOOLCHAIN.values()]
+
+
+def test_pip_toolchain_stands_in_when_no_native_tool_is_installed(tmp_path):
+    """The unactivated-virtualenv case: the tools sit beside the interpreter only."""
+    scripts = _install(tmp_path / "venv scripts", *YOWASP_TOOLS)
+    elsewhere = _install(tmp_path / "bin")
+    env = {"PATH": elsewhere}
+
+    selected = select_pip_toolchain(env, scripts_dir=scripts)
+
+    assert selected == {
+        "YOSYS": "yowasp-yosys",
+        "NEXTPNR_ECP5": "yowasp-nextpnr-ecp5",
+        "ECPPACK": "yowasp-ecppack",
+    }
+    # Named bare, and found through PATH: the generated Windows script tests the
+    # variable unquoted, and this directory has a space in its name.
+    assert {name: env[name] for name in selected} == selected
+    assert env["PATH"] == f"{scripts}{os.pathsep}{elsewhere}"
+
+
+def test_pip_toolchain_never_displaces_a_native_tool(tmp_path):
+    scripts = _install(tmp_path / "scripts", *YOWASP_TOOLS)
+    native = _install(tmp_path / "oss-cad-suite", *PIP_TOOLCHAIN)
+    env = {"PATH": native}
+
+    assert select_pip_toolchain(env, scripts_dir=scripts) == {}
+    assert env == {"PATH": native}
+
+
+def test_pip_toolchain_never_overrides_an_explicit_choice(tmp_path):
+    scripts = _install(tmp_path / "scripts", *YOWASP_TOOLS)
+    elsewhere = _install(tmp_path / "bin")
+    env = {"PATH": elsewhere, "YOSYS": "/opt/pinned/yosys"}
+
+    selected = select_pip_toolchain(env, scripts_dir=scripts)
+
+    assert "YOSYS" not in selected
+    assert env["YOSYS"] == "/opt/pinned/yosys"
+    assert selected == {"NEXTPNR_ECP5": "yowasp-nextpnr-ecp5", "ECPPACK": "yowasp-ecppack"}
+
+
+def test_pip_toolchain_fills_in_only_the_tools_that_are_missing(tmp_path):
+    scripts = _install(tmp_path / "scripts", *YOWASP_TOOLS)
+    native = _install(tmp_path / "native", "yosys")
+    env = {"PATH": native}
+
+    assert select_pip_toolchain(env, scripts_dir=scripts) == {
+        "NEXTPNR_ECP5": "yowasp-nextpnr-ecp5",
+        "ECPPACK": "yowasp-ecppack",
+    }
+    assert "YOSYS" not in env
+
+
+def test_pip_toolchain_already_on_path_leaves_path_alone(tmp_path):
+    scripts = _install(tmp_path / "scripts", *YOWASP_TOOLS)
+    env = {"PATH": scripts}
+
+    assert len(select_pip_toolchain(env, scripts_dir=scripts)) == 3
+    assert env["PATH"] == scripts
+
+
+def test_pip_toolchain_selects_nothing_when_nothing_is_installed(tmp_path):
+    empty = _install(tmp_path / "empty")
+    env = {"PATH": empty}
+
+    assert select_pip_toolchain(env, scripts_dir=_install(tmp_path / "scripts")) == {}
+    assert env == {"PATH": empty}
+
+
+def test_pip_toolchain_selection_is_idempotent(tmp_path):
+    scripts = _install(tmp_path / "scripts", *YOWASP_TOOLS)
+    env = {"PATH": _install(tmp_path / "bin")}
+    select_pip_toolchain(env, scripts_dir=scripts)
+    first = dict(env)
+
+    assert select_pip_toolchain(env, scripts_dir=scripts) == {}
+    assert env == first
+
+
+def test_the_yosys_guard_checks_the_selected_pip_yosys(monkeypatch, tmp_path):
+    """Selection runs before the version guard, which must then resolve the same tool."""
+    scripts = _install(tmp_path / "scripts", *YOWASP_TOOLS)
+    monkeypatch.setenv("PATH", _install(tmp_path / "bin"))
+    # Set-but-empty is unset to the build script (``: ${YOSYS:=yosys}``) and so
+    # to the selection. Setting them here also has monkeypatch restore the real
+    # environment afterwards, which this call writes to.
+    for variable, _fallback in PIP_TOOLCHAIN.values():
+        monkeypatch.setenv(variable, "")
+
+    assert len(select_pip_toolchain(scripts_dir=scripts)) == 3
+
+    resolved = resolve_yosys_executable()
+    assert resolved is not None
+    assert os.path.dirname(resolved) == scripts
+    assert os.path.basename(resolved).startswith("yowasp-yosys")
