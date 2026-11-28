@@ -306,7 +306,10 @@ static void cmd_stats(void)
         console_put(fault_kind_name(kind));
         console_put(" ");
         console_put(detail);
-        console_put(" ");
+        // The registers on a line of their own. With every cause bit set the
+        // causes alone run to 190 characters, and one line holding both was
+        // 272: more than the 256 a MAKCU host reads a line into.
+        console_put("\r\n  cpu1 fault ");
         console_field("pc", s.cpu1_fault_pc);
         console_field("lr", s.cpu1_fault_lr);
         console_field("cfsr", s.cpu1_fault_cfsr);

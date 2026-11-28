@@ -798,6 +798,42 @@ static void test_greeting_depends_on_who_is_listening(void)
     assert(output_is(""));
 }
 
+// The MAKCU Python client reads a line into a 256-byte buffer, and what does
+// not fit it drops without a word. The buffer still holds the four bytes of
+// the prompt that came before the line, so a line may be 252. Nothing this
+// console prints may be longer, whatever the counters say.
+static void test_no_line_is_longer_than_a_makcu_host_can_hold(void)
+{
+    setup(0xFFFFFFFFu);
+    kmcmd_set_mode(KMCMD_MODE_OFF);
+    // The longest `stats` there can be: every counter at its ten digits, CPU1
+    // faulted with every cause bit set, every reset cause latched.
+    memset(&g_stats, 0xFF, sizeof(g_stats));
+    g_stats.link_ready = true;
+    g_stats.cpu1_alive = true;
+    g_stats.cpu1_released = false;
+    g_stats.cpu1_held_in_reset = true;
+    feed("help\r");
+    feed("stats\r");
+    feed("version\r");
+    feed("kmmode\r");
+    feed("fault\r");
+    memset(&g_stats, 0, sizeof(g_stats));
+    g_capture.text[g_capture.length] = '\0';
+    uint32_t longest = 0u;
+    uint32_t run = 0u;
+    for (uint32_t i = 0u; i < g_capture.length; ++i) {
+        if (g_capture.text[i] == '\n') {
+            run = 0u;
+        } else if (++run > longest) {
+            longest = run;
+        }
+    }
+    printf("console_test: longest line printed is %u bytes\n", (unsigned)longest);
+    fflush(stdout);
+    assert(longest > 0u && longest <= 252u);
+}
+
 int main(void)
 {
     test_format_u32();
@@ -832,6 +868,7 @@ int main(void)
     test_the_makcu_clients_opening_bytes_are_swallowed();
     test_a_frame_with_an_impossible_length_swallows_nothing();
     test_greeting_depends_on_who_is_listening();
+    test_no_line_is_longer_than_a_makcu_host_can_hold();
     test_no_provider_is_survivable();
 
     printf("console_test: all cases passed\n");
