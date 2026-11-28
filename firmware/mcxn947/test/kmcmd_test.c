@@ -1318,6 +1318,43 @@ static void test_the_button_stream_is_refused_and_switching_it_off_is_not(void)
     assert(g_mask_count == 0u && g_step_count == 0u);
 }
 
+// Every refusal is `km.<name>(!<token>)`, one token per reason, spelled the
+// same every time. A host can match on them.
+static void test_every_refusal_is_one_stable_token(void)
+{
+    static const struct {
+        const char *line;
+        const char *reply;
+    } cases[] = {
+        {"km.moveto(1,2)", "km.moveto(!noabsolute)\r\n>>>"},
+        {"km.getpos()", "km.getpos(!nopos)\r\n>>>"},
+        {"km.catch_ml(1)", "km.catch_ml(!nocatch)\r\n>>>"},
+        {"km.press(4)", "km.press(!nokeyboard)\r\n>>>"},
+        {"km.axis(1)", "km.axis(!nostream)\r\n>>>"},
+        {"km.buttons(1)", "km.buttons(!nostream)\r\n>>>"},
+        {"km.serial(0)", "km.serial(!nodevice)\r\n>>>"},
+        {"km.serial('ABC123')", "km.serial(!nodevice)\r\n>>>"},  // refused before its argument is read
+        {"km.frobnicate(1)", "km.frobnicate(!unknown)\r\n>>>"},
+        {"km.move(1)", "km.move(!badargs)\r\n>>>"},
+        {"km.left(7)", "km.left(!badstate)\r\n>>>"},
+        {"km.click(9)", "km.click(!nobutton)\r\n>>>"},
+        {"pad.hat(9)", "pad.hat(!badstate)\r\n>>>"},
+        {"pad.lx(1)", "pad.lx(!nopad)\r\n>>>"},
+    };
+    setup();
+    for (uint32_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        assert(line(cases[i].line) == KMCMD_HANDLED);
+        assert(strcmp(g_reply, cases[i].reply) == 0);
+    }
+    g_ready = false;
+    assert(line("km.move(1,1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.move(!notready)\r\n>>>") == 0);
+    g_ready = true;
+    g_device_class = KMCMD_DEVICE_PAD;
+    assert(line("km.move(1,1)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.move(!nomouse)\r\n>>>") == 0);
+}
+
 static void test_click_rejects_an_unknown_button(void)
 {
     setup();
@@ -2098,6 +2135,7 @@ int main(void)
     test_click_rejects_an_unknown_button();
     test_the_clients_side_button_names_are_accepted();
     test_the_button_stream_is_refused_and_switching_it_off_is_not();
+    test_every_refusal_is_one_stable_token();
     test_a_release_right_behind_its_press_waits_and_goes_out();
     test_a_release_follows_all_of_the_move_asked_for_before_it();
     test_moves_either_side_of_an_edge_stay_either_side();
