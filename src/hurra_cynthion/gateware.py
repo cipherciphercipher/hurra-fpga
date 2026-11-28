@@ -4,6 +4,7 @@
 # ruff: noqa: SIM117
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -1294,6 +1295,26 @@ def emit_host_rtlil(filename: str) -> None:
     output.write_text(rtlil.convert(host, name="bounded_mouse_host", ports=ports))
 
 
+#: The environment variable that picks the controller, and what it may say.
+#: ``spi`` is this file's top level: the external controller board on PMOD A.
+#: The others are the in-FPGA core of softcore_top.py, a feasibility prototype.
+CONTROLLER_VAR = "HURRA_CONTROLLER"
+CONTROLLER_VARIANTS = ("spi", "spi+softcore", "softcore")
+
+
+def top_level_for(variant: str):
+    """The top-level class for one controller variant."""
+    if variant not in CONTROLLER_VARIANTS:
+        raise SystemExit(
+            f"error: {CONTROLLER_VAR}={variant!r}; expected one of {', '.join(CONTROLLER_VARIANTS)}"
+        )
+    if variant == "spi":
+        return CynthionMouseHostTop
+    from .softcore_top import softcore_top_level
+
+    return softcore_top_level(variant)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--rtlil", metavar="filename")
@@ -1325,7 +1346,7 @@ def main() -> None:
 
     from luna import top_level_cli
 
-    top_level_cli(CynthionMouseHostTop)
+    top_level_cli(top_level_for(os.environ.get(CONTROLLER_VAR, "spi")))
 
 
 if __name__ == "__main__":
