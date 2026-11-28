@@ -221,4 +221,13 @@ uint8_t link_inject_device_class(void);
 // active generation matching). Leaving this state voids any queued budget.
 bool link_inject_ready(void);
 
+// The link's slot count as this side sees it: one tick per retired 125 us
+// slot, wrapping at 2^32. The FPGA times a click's hold on its own count of
+// the same slots, so an interval measured here in ticks is the same interval
+// there; the two differ only by a constant offset. kmcmd spaces the presses of
+// a repeated timed click with it. Only differences mean anything, and only
+// within one session: a link recovery can lose slots here, and it also tears
+// the session down, which discards whatever was being timed.
+uint32_t link_slot_clock(void);
+
 #endif  // HURRA_MCXN947_LINK_H

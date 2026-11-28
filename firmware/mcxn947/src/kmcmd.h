@@ -208,6 +208,14 @@ typedef struct {
     // question is never answered, so only `ready` gates.
     kmcmd_device_class_t (*device_class)(void *ctx);
 
+    // The link's slot count: free-running, one tick per 125 us, wrapping at
+    // 2^32. It is the clock the FPGA times a click's hold on, read on this
+    // side, so the two never drift apart. kmcmd uses it for one thing only:
+    // spacing the presses of a repeated timed click, which the FPGA cannot do
+    // for it because each press is a separate command. NULL means there is no
+    // clock, and `km.click(b,n,ms)` with n > 1 is refused `noclock`.
+    uint32_t (*slot_clock)(void *ctx);
+
     void *ctx;
 } kmcmd_ops_t;
 
@@ -225,13 +233,16 @@ void kmcmd_init(const kmcmd_ops_t *ops);
 void kmcmd_set_mode(kmcmd_mode_t mode);
 kmcmd_mode_t kmcmd_mode(void);
 
-// Hold ticks per millisecond, used only to turn a click's requested hold in
-// milliseconds into BUTTON_STATE.hold_reports. Despite the field's name the
-// gateware counts a hold on the link's own slot counter, one tick per 125 us
-// whatever the device's speed or report rate, so the figure is 8 for every
-// device and is declared rather than measured only because this module has no
-// clock. Setting it to 0 makes a click with an explicit delay refuse instead
-// of guessing.
+// Hold ticks per millisecond, used to turn a click's requested hold in
+// milliseconds into BUTTON_STATE.hold_reports and into slot_clock ticks.
+// Despite the field's name the gateware counts a hold on the link's own slot
+// counter, one tick per 125 us whatever the device's speed or report rate, so
+// the figure is 8 for every device. Setting it to 0 makes a click with an
+// explicit delay refuse instead of guessing.
+//
+// `km.click(b,n,ms)` is n presses of `ms` each with `ms` between a release and
+// the next press. The FPGA times every hold; this module times the gaps on
+// ops.slot_clock, which counts the same slots.
 void kmcmd_set_reports_per_ms(uint32_t reports_per_ms);
 
 // Try to handle one edited console line. `reply` receives a NUL-terminated

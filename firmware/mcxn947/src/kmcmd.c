@@ -71,6 +71,11 @@ static uint32_t s_click_mask;
 static uint32_t s_click_remaining;
 static uint32_t s_click_hold;
 static bool s_click_release_pending;
+// A repeated timed click between presses: the next one is not due until the
+// slot clock reaches s_click_due. The FPGA releases each press itself after
+// s_click_hold ticks, so the wait is the hold plus an equal gap.
+static bool s_click_waiting;
+static uint32_t s_click_due;
 
 static uint32_t s_accepted;
 static uint32_t s_refused;
@@ -759,19 +764,18 @@ static void handle_click(reply_t *reply, const char *name, const int32_t *args, 
             emit_refusal(reply, name, "noclock");
             return;
         }
-        if (repeats > 1u) {
-            // A held click's release is timed by the engine's hold_reports, not
-            // by us, so we cannot tell when one click ends and the next may
-            // begin. Repeating them would merge presses at an interval this
-            // module has no clock to measure.
-            emit_refusal(reply, name, "noclock");
-            return;
-        }
         uint64_t reports = (uint64_t)args[2] * (uint64_t)s_reports_per_ms;
         if (reports > 65535u) {
             reports = 65535u;  // hold_reports is u16 on the wire; clamp, never wrap
         }
         hold = (uint32_t)reports;
+        if (repeats > 1u && hold != 0u && s_ops.slot_clock == NULL) {
+            // A held click's release is timed by the engine, not by us, so
+            // without the link's slot clock we cannot tell when one click ends
+            // and the next may begin. Repeating them blind would merge presses.
+            emit_refusal(reply, name, "noclock");
+            return;
+        }
     }
 
     const char *blocked = sink_blocked(s_ops.buttons != NULL, false);
@@ -784,8 +788,23 @@ static void handle_click(reply_t *reply, const char *name, const int32_t *args, 
     s_click_remaining = repeats;
     s_click_hold = hold;
     s_click_release_pending = false;
+    s_click_waiting = false;  // a new click supersedes one still repeating
     note_accepted();
     emit_ack(reply, name, args, count);
+}
+
+// Whether the next press of a repeated timed click may go out. Compared
+// modulo 2^32, so the slot counter wrapping (every 149 hours) costs nothing.
+static bool click_gap_elapsed(void)
+{
+    if (!s_click_waiting) {
+        return true;
+    }
+    if (s_ops.slot_clock == NULL) {
+        return true;  // unreachable: handle_click refuses the repeat without a clock
+    }
+    const uint32_t late = s_ops.slot_clock(s_ops.ctx) - s_click_due;
+    return late < 0x80000000u;
 }
 
 static void handle_lock_button(reply_t *reply, const char *name, uint32_t bit, const int32_t *args,
@@ -1172,7 +1191,9 @@ bool kmcmd_step(void)
     // Clicks first. A press/release pair is latency-sensitive in a way a
     // displacement is not: the move still lands wherever it lands, but a click
     // queued behind a long move would arrive long after the host asked for it.
-    if (s_click_remaining != 0u || s_click_release_pending) {
+    // A repeated timed click that is between presses is not ready, and motion
+    // drains underneath it instead of waiting out the gap.
+    if (s_click_release_pending || (s_click_remaining != 0u && click_gap_elapsed())) {
         if (s_ops.buttons == NULL) {
             return false;
         }
@@ -1199,11 +1220,21 @@ bool kmcmd_step(void)
         // (injection.py arms a click-release target from it), so queueing one
         // here would cut the press short. Without one we owe the release.
         s_click_release_pending = (s_click_hold == 0u);
+        s_click_waiting = false;
         if (s_click_hold != 0u) {
             // The engine restores the pre-click mask when the hold expires, so
             // that is what the sink will be holding.
             s_buttons &= ~s_click_mask;
             s_buttons_sent = s_buttons;
+            if (s_click_remaining != 0u && s_ops.slot_clock != NULL) {
+                // The engine releases this press s_click_hold ticks after it
+                // took the command; the next press follows one more hold
+                // later. Both ends count the same link slots, and the command
+                // latency (a slot or two) is the same for every press, so the
+                // gap the PC sees is the hold, not the hold plus the latency.
+                s_click_waiting = true;
+                s_click_due = s_ops.slot_clock(s_ops.ctx) + (2u * s_click_hold);
+            }
         }
         return true;
     }
@@ -1282,6 +1313,7 @@ void kmcmd_set_link(bool up)
     s_click_remaining = 0u;
     s_click_hold = 0u;
     s_click_release_pending = false;
+    s_click_waiting = false;
     s_buttons = 0u;
     s_buttons_sent = 0u;
     s_physical = 0u;
@@ -1330,6 +1362,8 @@ void kmcmd_init(const kmcmd_ops_t *ops)
     s_click_remaining = 0u;
     s_click_hold = 0u;
     s_click_release_pending = false;
+    s_click_waiting = false;
+    s_click_due = 0u;
     s_accepted = 0u;
     s_refused = 0u;
     s_dropped = 0u;

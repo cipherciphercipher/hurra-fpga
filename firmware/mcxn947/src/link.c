@@ -1687,6 +1687,14 @@ bool link_inject_ready(void)
     return s_ready && (inj_session_phase(&s_inj) == INJ_PHASE_INJECTING);
 }
 
+uint32_t link_slot_clock(void)
+{
+    // One aligned read of a counter the ISR owns, for the reason
+    // link_inject_ready() gives: there is nothing to tear, and a value one
+    // slot stale moves a click's gap by 125 us.
+    return link_retire_counters()->slots;
+}
+
 // --- Periodic report -------------------------------------------------------
 
 #define LINK_REPORT_MS 1000u

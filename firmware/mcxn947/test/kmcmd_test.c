@@ -138,6 +138,15 @@ static kmcmd_device_class_t sink_device_class(void *ctx)
     return g_device_class;
 }
 
+// The link's slot count, as the test sets it: one tick per 125 us.
+static uint32_t g_slot_now;
+
+static uint32_t sink_slot_clock(void *ctx)
+{
+    (void)ctx;
+    return g_slot_now;
+}
+
 static char g_reply[KMCMD_REPLY_MAX];
 
 static void setup(void)
@@ -158,6 +167,7 @@ static void setup(void)
     g_ready = true;
     g_device_class = KMCMD_DEVICE_MOUSE;
     g_refuse_after = 0xFFFFFFFFu;
+    g_slot_now = 1000u;
     memset(g_reply, 0, sizeof(g_reply));
 
     const kmcmd_ops_t ops = {
@@ -168,6 +178,7 @@ static void setup(void)
         .absolute_hold = sink_absolute_hold,
         .ready = sink_ready,
         .device_class = sink_device_class,
+        .slot_clock = sink_slot_clock,
         .ctx = NULL,
     };
     kmcmd_init(&ops);
@@ -734,6 +745,158 @@ static void test_click_hold_is_clamped_not_wrapped(void)
     line("km.click(1,1,60000)");  // 480000 reports, far past u16
     drain();
     assert(g_mask_hold[0] == 65535u);
+}
+
+// Step until nothing more comes out, with the slot clock standing still.
+static void step_until_idle(void)
+{
+    uint32_t iterations = 0u;
+    while (kmcmd_step() && iterations < 4096u) {
+        iterations++;
+    }
+    assert(iterations < 4096u);
+}
+
+// km.click(b,n,ms): n presses of `ms`, with `ms` between a release and the next
+// press. The FPGA times each hold; kmcmd spaces the presses on the link's slot
+// clock, 2 x hold apart. Before the clock existed this answered `noclock`.
+static void test_repeated_timed_click_spaces_presses_on_the_slot_clock(void)
+{
+    setup();
+    assert(line("km.click(1,2,20)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.click(1,2,20)\r\n>>>") == 0);
+
+    step_until_idle();
+    assert(g_mask_count == 1u);
+    assert(g_mask_writes[0] == KMCMD_BUTTON_LEFT);
+    assert(g_mask_hold[0] == 160u);  // 20 ms at 8 ticks per ms
+    // The second press is owed, and is not sent early.
+    assert(kmcmd_pending());
+
+    g_slot_now += 319u;  // one tick short of hold + gap
+    step_until_idle();
+    assert(g_mask_count == 1u);
+    assert(kmcmd_pending());
+
+    g_slot_now += 1u;
+    step_until_idle();
+    assert(g_mask_count == 2u);
+    assert(g_mask_writes[1] == KMCMD_BUTTON_LEFT);
+    assert(g_mask_hold[1] == 160u);
+    // The engine releases the last press itself: nothing further is owed, and
+    // no release frame of ours cuts a hold short.
+    assert(!kmcmd_pending());
+    g_slot_now += 100000u;
+    step_until_idle();
+    assert(g_mask_count == 2u);
+}
+
+// The slot counter wraps every 149 hours. A gap that spans the wrap still ends
+// when it should, and not 149 hours later or at once.
+static void test_repeated_timed_click_gap_spans_the_slot_clock_wrap(void)
+{
+    setup();
+    g_slot_now = 0xFFFFFF00u;
+    assert(line("km.click(1,3,20)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_mask_count == 1u);
+
+    g_slot_now = 0xFFFFFFFFu;  // 255 ticks in: not due
+    step_until_idle();
+    assert(g_mask_count == 1u);
+    g_slot_now = 0x0000003Fu;  // 319 ticks in, past the wrap: not due
+    step_until_idle();
+    assert(g_mask_count == 1u);
+    g_slot_now = 0x00000040u;  // 320 ticks in
+    step_until_idle();
+    assert(g_mask_count == 2u);
+    assert(kmcmd_pending());  // the third press is still owed
+
+    g_slot_now += 320u;
+    step_until_idle();
+    assert(g_mask_count == 3u);
+    assert(!kmcmd_pending());
+}
+
+// A move asked for while a repeated click is between presses must not wait out
+// the gap behind it.
+static void test_motion_drains_between_the_presses_of_a_repeated_click(void)
+{
+    setup();
+    assert(line("km.click(1,2,20)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_mask_count == 1u);
+
+    assert(line("km.move(10,-3)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_step_count == 1u);
+    assert(g_steps[0].dx == 10 && g_steps[0].dy == -3);
+    assert(g_mask_count == 1u);
+
+    g_slot_now += 320u;
+    step_until_idle();
+    assert(g_mask_count == 2u);
+}
+
+// Without the clock there is still no honest way to space the presses, and the
+// answer is the same one token as before. A single timed click and an untimed
+// repeat never needed it.
+static void test_repeated_timed_click_without_a_clock_is_refused(void)
+{
+    setup();
+    const kmcmd_ops_t no_clock = {
+        .relative = sink_relative,
+        .buttons = sink_buttons,
+        .physical_mask = sink_physical_mask,
+        .ready = sink_ready,
+        .device_class = sink_device_class,
+        .ctx = NULL,
+    };
+    kmcmd_init(&no_clock);
+    kmcmd_set_mode(KMCMD_MODE_MAKCU);
+
+    assert(line("km.click(1,2,20)") == KMCMD_HANDLED);
+    assert(strcmp(g_reply, "km.click(!noclock)\r\n>>>") == 0);
+    assert(!kmcmd_pending());
+    assert(g_mask_count == 0u);
+
+    assert(line("km.click(1,1,20)") == KMCMD_HANDLED);
+    assert(!replied("!"));
+    step_until_idle();
+    assert(g_mask_count == 1u && g_mask_hold[0] == 160u);
+
+    assert(line("km.click(1,2)") == KMCMD_HANDLED);
+    assert(!replied("!"));
+    // A repeat with a zero hold is the untimed form too.
+    assert(line("km.click(1,2,0)") == KMCMD_HANDLED);
+    assert(!replied("!"));
+}
+
+// A new click replaces one still repeating, and a link drop forgets it: the
+// FPGA's own hold died with the session, so the presses still owed are void.
+static void test_a_repeating_click_is_superseded_and_dropped_with_the_link(void)
+{
+    setup();
+    assert(line("km.click(1,5,20)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_mask_count == 1u);
+
+    // Superseded: the right button goes down at once, not after the left's gap.
+    assert(line("km.click(2,1,20)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_mask_count == 2u);
+    assert(g_mask_writes[1] == KMCMD_BUTTON_RIGHT);
+    assert(!kmcmd_pending());
+
+    assert(line("km.click(1,5,20)") == KMCMD_HANDLED);
+    step_until_idle();
+    assert(g_mask_count == 3u);
+    assert(kmcmd_pending());
+    kmcmd_set_link(false);
+    assert(!kmcmd_pending());
+    g_slot_now += 100000u;
+    step_until_idle();
+    assert(g_mask_count == 3u);
 }
 
 static void test_click_rejects_an_unknown_button(void)
@@ -1496,6 +1659,11 @@ int main(void)
     test_click_presses_and_releases();
     test_click_delay_becomes_hold_reports();
     test_click_hold_is_clamped_not_wrapped();
+    test_repeated_timed_click_spaces_presses_on_the_slot_clock();
+    test_repeated_timed_click_gap_spans_the_slot_clock_wrap();
+    test_motion_drains_between_the_presses_of_a_repeated_click();
+    test_repeated_timed_click_without_a_clock_is_refused();
+    test_a_repeating_click_is_superseded_and_dropped_with_the_link();
     test_click_rejects_an_unknown_button();
 
     test_wheel_is_one_notch_per_step_but_keeps_the_total();

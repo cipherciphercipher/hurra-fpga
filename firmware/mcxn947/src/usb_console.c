@@ -436,6 +436,12 @@ static kmcmd_device_class_t km_device_class(void *ctx)
     return (kmcmd_device_class_t)link_inject_device_class();
 }
 
+static uint32_t km_slot_clock(void *ctx)
+{
+    (void)ctx;
+    return link_slot_clock();
+}
+
 static const kmcmd_ops_t s_kmcmd_ops = {
     .relative = km_relative,
     .buttons = km_buttons,
@@ -444,6 +450,7 @@ static const kmcmd_ops_t s_kmcmd_ops = {
     .absolute_hold = km_absolute_hold,
     .ready = km_ready,
     .device_class = km_device_class,
+    .slot_clock = km_slot_clock,
     .ctx = NULL,
 };
 
@@ -453,9 +460,9 @@ void usb_console_init(void)
     kmcmd_init(&s_kmcmd_ops);
     // The gateware times a click's hold on its link slot counter, 8 ticks to
     // the millisecond at every device speed, and this is the only place that
-    // figure is declared to kmcmd -- it has no clock, so it cannot measure it.
-    // It is used solely to turn a click's requested hold in milliseconds into
-    // BUTTON_STATE.hold_reports.
+    // figure is declared to kmcmd. It turns a click's requested hold in
+    // milliseconds into BUTTON_STATE.hold_reports, and into ticks of
+    // km_slot_clock above for the gap between the presses of a repeated click.
     kmcmd_set_reports_per_ms(8u);
 
     usb_console_hardware_init();
