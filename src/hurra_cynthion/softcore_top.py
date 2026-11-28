@@ -12,8 +12,12 @@ A feasibility prototype, selected with ``HURRA_CONTROLLER``:
     same core, its memory and its UART added beside it and wired to nothing
     else. It exists to answer one question: does the core fit without taking
     the SPI side out?
+``softcore+serial``
+    ``CynthionSoftcorePlusSerialTop``. ``softcore`` with a USB serial device
+    added on the CONTROL port's own PHY, looped back to itself. Also a single
+    question: what would the faster console cost in the full design?
 
-Two more knobs, also from the environment, so that place-and-route can compare
+More knobs, also from the environment, so that place-and-route can compare
 them without editing a file:
 
 ``HURRA_SOFTCORE_CPU``        ``vexriscv-imc`` (default) or ``picorv32``
@@ -23,6 +27,10 @@ them without editing a file:
                               policy control
 ``HURRA_SOFTCORE_FIRMWARE``   the directory holding ``rom.bin`` and ``ram.bin``
                               (default ``firmware/softcore/build/<isa>``)
+``HURRA_SOFTCORE_READ``       PicoRV32 only: ``direct`` (default) gives the core
+                              a memory word the cycle it is read; ``registered``
+                              holds it in a register for a cycle first, which
+                              is slower for the core and easier on timing
 
 Everything not named above is wired as ``CynthionMouseHostTop`` wires it, and
 that class is untouched: the default build is still byte for byte the design
@@ -39,6 +47,7 @@ from pathlib import Path
 
 from amaranth import Const, Elaboratable, Module, Signal
 from luna.gateware.interface.ulpi import UTMITranslator
+from luna.gateware.usb.devices.acm import USBSerialDevice
 
 from .debug_block import DebugRegisterBlock
 from .debug_regs import report_injection_register_map
@@ -52,11 +61,18 @@ from .softcore_plane import RegisterInjectionDataPlane
 from .softcore_soc import CORES, REPO, ControllerCore
 from .types import HostError
 
-__all__ = ["CynthionSoftcoreTop", "CynthionSpiPlusSoftcoreTop", "softcore_top_level"]
+__all__ = [
+    "CynthionSoftcorePlusSerialTop",
+    "CynthionSoftcoreTop",
+    "CynthionSpiPlusSoftcoreTop",
+    "softcore_top_level",
+]
 
 CPU_VAR = "HURRA_SOFTCORE_CPU"
 DEBUG_VAR = "HURRA_SOFTCORE_DEBUG"
 FIRMWARE_VAR = "HURRA_SOFTCORE_FIRMWARE"
+READ_VAR = "HURRA_SOFTCORE_READ"
+READ_PATHS = ("direct", "registered")
 
 
 def _selected_core() -> str:
@@ -64,6 +80,18 @@ def _selected_core() -> str:
     if core not in CORES:
         raise SystemExit(f"error: {CPU_VAR}={core!r}; expected one of {', '.join(CORES)}")
     return core
+
+
+def _controller() -> ControllerCore:
+    """The core the environment selects, with its firmware in its memory."""
+    core = _selected_core()
+    read_path = os.environ.get(READ_VAR, "direct")
+    if read_path not in READ_PATHS:
+        raise SystemExit(
+            f"error: {READ_VAR}={read_path!r}; expected one of {', '.join(READ_PATHS)}"
+        )
+    rom, ram = _firmware(core)
+    return ControllerCore(core=core, rom=rom, ram=ram, registered_read=read_path == "registered")
 
 
 def _firmware(core: str) -> tuple[bytes, bytes]:
@@ -153,9 +181,7 @@ class CynthionSpiPlusSoftcoreTop(CynthionMouseHostTop):
 
     def elaborate(self, platform) -> Module:
         m = super().elaborate(platform)
-        core = _selected_core()
-        rom, ram = _firmware(core)
-        m.submodules.controller = controller = ControllerCore(core=core, rom=rom, ram=ram)
+        m.submodules.controller = controller = _controller()
         m.submodules.registers = registers = ControllerRegisters(_NoPlane(), _NoStore())
         m.d.comb += [
             registers.bus_stb.eq(controller.bus_stb),
@@ -193,9 +219,7 @@ class CynthionSoftcoreTop(Elaboratable):
         m.submodules.injection_plane = plane = RegisterInjectionDataPlane(host.descriptor_store)
         self.injection_plane = plane
 
-        core = _selected_core()
-        rom, ram = _firmware(core)
-        m.submodules.controller = controller = ControllerCore(core=core, rom=rom, ram=ram)
+        m.submodules.controller = controller = _controller()
         m.submodules.registers = registers = ControllerRegisters(plane, host.descriptor_store)
         self.controller = controller
         self.registers = registers
@@ -420,6 +444,37 @@ class CynthionSoftcoreTop(Elaboratable):
         )
 
 
+class CynthionSoftcorePlusSerialTop(CynthionSoftcoreTop):
+    """The soft-core design with a USB serial device added on the CONTROL port.
+
+    A cost measurement, not a console. The device is LUNA's ready-made CDC-ACM
+    one on ``control_phy``, complete enough to enumerate, and whatever it is
+    sent it sends back; the UART console is still there beside it. A real one
+    would be wired to the registers in the UART's place, and would also need
+    the hand-over of the CONTROL port between the FPGA and the debug chip,
+    which is not here.
+    """
+
+    def elaborate(self, platform) -> Module:
+        m = super().elaborate(platform)
+        m.submodules.serial = serial = USBSerialDevice(
+            bus=platform.request("control_phy"), idVendor=0x1209, idProduct=0x0001
+        )
+        m.d.comb += [
+            serial.tx.payload.eq(serial.rx.payload),
+            serial.tx.valid.eq(serial.rx.valid),
+            serial.tx.first.eq(serial.rx.first),
+            serial.tx.last.eq(serial.rx.last),
+            serial.rx.ready.eq(serial.tx.ready),
+            serial.connect.eq(1),
+        ]
+        return m
+
+
 def softcore_top_level(variant: str):
     """The top-level class for a soft-core ``HURRA_CONTROLLER`` variant."""
-    return {"softcore": CynthionSoftcoreTop, "spi+softcore": CynthionSpiPlusSoftcoreTop}[variant]
+    return {
+        "softcore": CynthionSoftcoreTop,
+        "spi+softcore": CynthionSpiPlusSoftcoreTop,
+        "softcore+serial": CynthionSoftcorePlusSerialTop,
+    }[variant]

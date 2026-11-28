@@ -1299,7 +1299,7 @@ def emit_host_rtlil(filename: str) -> None:
 #: ``spi`` is this file's top level: the external controller board on PMOD A.
 #: The others are the in-FPGA core of softcore_top.py, a feasibility prototype.
 CONTROLLER_VAR = "HURRA_CONTROLLER"
-CONTROLLER_VARIANTS = ("spi", "spi+softcore", "softcore")
+CONTROLLER_VARIANTS = ("spi", "spi+softcore", "softcore", "softcore+serial")
 
 
 def top_level_for(variant: str):

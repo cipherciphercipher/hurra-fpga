@@ -9,8 +9,8 @@ the prototype is to compare them:
     ``luna-soc`` package ships it (it is the core Cynthion's own SoC gateware
     uses). Five-stage pipeline, separate instruction and data buses.
 ``picorv32``
-    PicoRV32, RV32IC, one bus, three to five cycles an instruction. Its source
-    is not part of any installed package; it is read from
+    PicoRV32, RV32IC, one bus, several cycles an instruction. Its source is
+    not part of any installed package; it is read from
     ``out/softcore/cores/picorv32/picorv32.v`` when that file has been put there.
 
 Memory is two block-RAM arrays the bitstream initialises:
@@ -21,9 +21,11 @@ Memory is two block-RAM arrays the bitstream initialises:
 * a data RAM at ``RAM_BASE``, 16 KB, holding constants, variables and the
   stack: eight 4096x4 block RAMs.
 
-Registers (``softcore_bus.py``) are at ``softcore_regs.PERIPHERAL_BASE``. An
-address in none of the three is never acknowledged: the core stops there, the
-watchdog runs out, and the plane goes back to passing reports through.
+Registers (``softcore_bus.py``) are at ``softcore_regs.PERIPHERAL_BASE``. Only
+two address bits are decoded, so each of the three repeats through its part of
+the address space and no address goes unanswered. A prototype's shortcut: a
+finished port would decode fully and stop the core on an address that is
+nobody's.
 """
 
 from __future__ import annotations
@@ -75,12 +77,22 @@ def _words(image: bytes, size: int, what: str) -> list[int]:
 
 
 class ControllerCore(Elaboratable):
-    """One core, its ROM and RAM, and a master port onto the register bus."""
+    """One core, its ROM and RAM, and a master port onto the register bus.
 
-    def __init__(self, *, core: str, rom: bytes, ram: bytes) -> None:
+    ``registered_read`` applies to PicoRV32 only. Wired directly (the
+    default, and what every simulated figure was measured with), a word read
+    from a block RAM runs straight into the core's instruction decoder: 4.1 ns
+    out of the block RAM, a route across the die, then the decoder. With
+    ``registered_read`` the word is held in a register for a cycle first:
+    three clock cycles per memory access instead of two, and a path that
+    starts beside the core.
+    """
+
+    def __init__(self, *, core: str, rom: bytes, ram: bytes, registered_read: bool = False) -> None:
         if core not in CORES:
             raise SystemExit(f"error: unknown core {core!r}; expected one of {', '.join(CORES)}")
         self.core = core
+        self.registered_read = registered_read
         self._rom = _words(rom, ROM_BYTES, "program")
         self._ram = _words(ram, RAM_BYTES, "data")
 
@@ -101,35 +113,28 @@ class ControllerCore(Elaboratable):
         if platform is not None:
             platform.add_file(*core_source(self.core))
 
-        rom_words = ROM_BYTES // 4
-        ram_words = RAM_BYTES // 4
-        m.submodules.rom = rom = Memory(shape=32, depth=rom_words, init=self._rom)
-        m.submodules.ram = ram = Memory(shape=32, depth=ram_words, init=self._ram)
+        m.submodules.rom = rom = Memory(shape=32, depth=ROM_BYTES // 4, init=self._rom)
+        m.submodules.ram = ram = Memory(shape=32, depth=RAM_BYTES // 4, init=self._ram)
         rom_read = rom.read_port(domain="usb")
         ram_read = ram.read_port(domain="usb")
         ram_write = ram.write_port(domain="usb", granularity=8)
 
-        # The data side, common to both cores: a word address, byte selects,
-        # and an acknowledge a cycle after the access.
-        data_stb = Signal()
+        # The data side, common to both cores: a word address, byte selects
+        # and write data, decoded into the RAM, the registers or (PicoRV32
+        # only) the ROM.
         data_we = Signal()
         data_adr = Signal(30)
         data_sel = Signal(4)
         data_wdata = Signal(32)
-        data_rdata = Signal(32)
-        data_ack = Signal()
-
         in_registers = data_adr[29]
         in_ram = ~data_adr[29] & data_adr[26]
         in_rom = ~data_adr[29] & ~data_adr[26]
-        ram_ack = Signal()
-        m.d.usb += ram_ack.eq(data_stb & in_ram & ~ram_ack)
+        ram_store = Signal()  # write the RAM this cycle
         m.d.comb += [
             ram_read.addr.eq(data_adr[: len(ram_read.addr)]),
             ram_write.addr.eq(data_adr[: len(ram_write.addr)]),
             ram_write.data.eq(data_wdata),
-            ram_write.en.eq(Mux(data_stb & in_ram & data_we & ~ram_ack, data_sel, 0)),
-            self.bus_stb.eq(data_stb & in_registers),
+            ram_write.en.eq(Mux(ram_store, data_sel, 0)),
             self.bus_we.eq(data_we),
             self.bus_adr.eq(data_adr[:5]),
             self.bus_wdata.eq(data_wdata),
@@ -140,20 +145,24 @@ class ControllerCore(Elaboratable):
         if self.core == "vexriscv-imc":
             # Instructions come from the ROM on a bus of their own, so the data
             # bus never has to reach it: constants are linked into the RAM.
+            # Each side answers the cycle after it is asked.
             fetch_stb = Signal()
             fetch_cyc = Signal()
             fetch_adr = Signal(30)
             fetch_ack = Signal()
             data_cyc = Signal()
-            data_stb_raw = Signal()
-            m.d.usb += fetch_ack.eq(fetch_cyc & fetch_stb & ~fetch_ack)
+            data_stb = Signal()
+            ram_ack = Signal()
+            data_access = data_cyc & data_stb
+            m.d.usb += [
+                fetch_ack.eq(fetch_cyc & fetch_stb & ~fetch_ack),
+                ram_ack.eq(data_access & in_ram & ~ram_ack),
+            ]
             m.d.comb += [
                 rom_read.addr.eq(fetch_adr[: len(rom_read.addr)]),
-                data_stb.eq(data_cyc & data_stb_raw),
-                data_ack.eq(ram_ack | self.bus_ack),
-                data_rdata.eq(Mux(self.bus_ack, self.bus_rdata, ram_read.data)),
+                ram_store.eq(data_access & in_ram & data_we & ~ram_ack),
+                self.bus_stb.eq(data_access & in_registers),
             ]
-            del in_rom
             m.submodules.cpu = Instance(
                 "VexRiscv",
                 i_clk=ClockSignal("usb"),
@@ -169,76 +178,102 @@ class ControllerCore(Elaboratable):
                 i_iBusWishbone_DAT_MISO=rom_read.data,
                 i_iBusWishbone_ERR=Const(0, 1),
                 o_dBusWishbone_CYC=data_cyc,
-                o_dBusWishbone_STB=data_stb_raw,
-                i_dBusWishbone_ACK=data_ack,
+                o_dBusWishbone_STB=data_stb,
+                i_dBusWishbone_ACK=ram_ack | self.bus_ack,
                 o_dBusWishbone_WE=data_we,
                 o_dBusWishbone_ADR=data_adr,
-                i_dBusWishbone_DAT_MISO=data_rdata,
+                i_dBusWishbone_DAT_MISO=Mux(self.bus_ack, self.bus_rdata, ram_read.data),
                 o_dBusWishbone_DAT_MOSI=data_wdata,
                 o_dBusWishbone_SEL=data_sel,
                 i_dBusWishbone_ERR=Const(0, 1),
             )
-        else:
-            # PicoRV32: one bus for instructions and data, so the ROM is on it
-            # too. A read is acknowledged the cycle after it is asked for.
-            valid = Signal()
-            address = Signal(32)
-            strobe = Signal(4)
-            rom_ack = Signal()
-            m.d.usb += rom_ack.eq(valid & in_rom & ~rom_ack)
-            m.d.comb += [
-                data_stb.eq(valid),
-                data_adr.eq(address[2:]),
-                data_we.eq(strobe != 0),
-                data_sel.eq(strobe),
-                rom_read.addr.eq(data_adr[: len(rom_read.addr)]),
-                data_ack.eq(ram_ack | rom_ack | self.bus_ack),
-                data_rdata.eq(
-                    Mux(self.bus_ack, self.bus_rdata, Mux(rom_ack, rom_read.data, ram_read.data))
-                ),
-            ]
-            # RV32IC with nothing optional but the two traps. They stay on
-            # purpose: a core that fetches something that is not an instruction,
-            # or reads a word from an odd address, stops for good instead of
-            # running on, and a stopped core is one the watchdog takes the link
-            # away from. Compressed instructions are not optional either: the
-            # firmware is 28.8 KB with them and 39 KB without, against a 32 KB
-            # ROM.
-            m.submodules.cpu = Instance(
-                "picorv32",
-                p_ENABLE_COUNTERS=0,
-                p_ENABLE_COUNTERS64=0,
-                p_ENABLE_REGS_16_31=1,
-                p_ENABLE_REGS_DUALPORT=1,
-                p_TWO_STAGE_SHIFT=1,
-                p_BARREL_SHIFTER=0,
-                p_TWO_CYCLE_COMPARE=0,
-                p_TWO_CYCLE_ALU=0,
-                p_COMPRESSED_ISA=1,
-                p_CATCH_MISALIGN=1,
-                p_CATCH_ILLINSN=1,
-                p_ENABLE_PCPI=0,
-                p_ENABLE_MUL=0,
-                p_ENABLE_FAST_MUL=0,
-                p_ENABLE_DIV=0,
-                p_ENABLE_IRQ=0,
-                p_ENABLE_TRACE=0,
-                p_REGS_INIT_ZERO=0,
-                p_PROGADDR_RESET=Const(MEMORY_BASE, 32),
-                p_STACKADDR=Const(0xFFFF_FFFF, 32),
-                i_clk=ClockSignal("usb"),
-                i_resetn=~reset,
-                o_mem_valid=valid,
-                i_mem_ready=data_ack,
-                o_mem_addr=address,
-                o_mem_wdata=data_wdata,
-                o_mem_wstrb=strobe,
-                i_mem_rdata=data_rdata,
-                i_irq=Const(0, 32),
-                i_pcpi_wr=Const(0, 1),
-                i_pcpi_rd=Const(0, 32),
-                i_pcpi_wait=Const(0, 1),
-                i_pcpi_ready=Const(0, 1),
-            )
+            return m
 
+        # PicoRV32: one bus for instructions and data, so the ROM is on it
+        # too. The core holds ``valid`` and its address until ``ready``.
+        valid = Signal()
+        address = Signal(32)
+        strobe = Signal(4)
+        ready = Signal()
+        read_data = Signal(32)
+        memory_data = Mux(in_rom, rom_read.data, ram_read.data)
+        m.d.comb += [
+            data_adr.eq(address[2:]),
+            data_we.eq(strobe != 0),
+            data_sel.eq(strobe),
+            rom_read.addr.eq(data_adr[: len(rom_read.addr)]),
+        ]
+        if self.registered_read:
+            # Idle: the memories are addressed (and the RAM written) as soon
+            # as the core asks. Memory: their word is out, and is latched.
+            # Done: the core is given the latched word and lets go.
+            idle = Signal(init=1)
+            fetching = Signal()
+            m.d.comb += [
+                ram_store.eq(valid & idle & in_ram & data_we),
+                self.bus_stb.eq(valid & idle & in_registers),
+            ]
+            m.d.usb += ready.eq(0)
+            with m.If(ready):
+                m.d.usb += idle.eq(1)
+            with m.Elif(fetching):
+                m.d.usb += [fetching.eq(0), read_data.eq(memory_data), ready.eq(1)]
+            with m.Elif(valid & idle & (in_rom | in_ram)):
+                m.d.usb += [idle.eq(0), fetching.eq(1)]
+            with m.Elif(valid & idle & self.bus_ack):
+                m.d.usb += [idle.eq(0), read_data.eq(self.bus_rdata), ready.eq(1)]
+        else:
+            # The memories answer the cycle after they are asked, their word
+            # going to the core as it comes.
+            memory_ack = Signal()
+            m.d.usb += memory_ack.eq(valid & (in_rom | in_ram) & ~memory_ack)
+            m.d.comb += [
+                ram_store.eq(valid & in_ram & data_we & ~memory_ack),
+                self.bus_stb.eq(valid & in_registers),
+                ready.eq(memory_ack | self.bus_ack),
+                read_data.eq(Mux(self.bus_ack, self.bus_rdata, memory_data)),
+            ]
+
+        # RV32IC with nothing optional but the two traps. They stay on
+        # purpose: a core that fetches something that is not an instruction,
+        # or reads a word from an odd address, stops for good instead of
+        # running on, and a stopped core is one the watchdog takes the link
+        # away from. Compressed instructions are not optional either: the
+        # firmware is 28.8 KB with them and 39 KB without, against a 32 KB ROM.
+        m.submodules.cpu = Instance(
+            "picorv32",
+            p_ENABLE_COUNTERS=0,
+            p_ENABLE_COUNTERS64=0,
+            p_ENABLE_REGS_16_31=1,
+            p_ENABLE_REGS_DUALPORT=1,
+            p_TWO_STAGE_SHIFT=1,
+            p_BARREL_SHIFTER=0,
+            p_TWO_CYCLE_COMPARE=0,
+            p_TWO_CYCLE_ALU=0,
+            p_COMPRESSED_ISA=1,
+            p_CATCH_MISALIGN=1,
+            p_CATCH_ILLINSN=1,
+            p_ENABLE_PCPI=0,
+            p_ENABLE_MUL=0,
+            p_ENABLE_FAST_MUL=0,
+            p_ENABLE_DIV=0,
+            p_ENABLE_IRQ=0,
+            p_ENABLE_TRACE=0,
+            p_REGS_INIT_ZERO=0,
+            p_PROGADDR_RESET=Const(MEMORY_BASE, 32),
+            p_STACKADDR=Const(0xFFFF_FFFF, 32),
+            i_clk=ClockSignal("usb"),
+            i_resetn=~reset,
+            o_mem_valid=valid,
+            i_mem_ready=ready,
+            o_mem_addr=address,
+            o_mem_wdata=data_wdata,
+            o_mem_wstrb=strobe,
+            i_mem_rdata=read_data,
+            i_irq=Const(0, 32),
+            i_pcpi_wr=Const(0, 1),
+            i_pcpi_rd=Const(0, 32),
+            i_pcpi_wait=Const(0, 1),
+            i_pcpi_ready=Const(0, 1),
+        )
         return m
