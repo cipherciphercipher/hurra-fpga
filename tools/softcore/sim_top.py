@@ -37,11 +37,13 @@ INTERFACE = 0
 
 
 class SimTop(Elaboratable):
-    def __init__(self, *, core: str, rom: bytes, ram: bytes) -> None:
+    def __init__(self, *, core: str, rom: bytes, ram: bytes, registered_read: bool = False) -> None:
         self.store = DescriptorStore()
         self.plane = RegisterInjectionDataPlane(self.store)
         self.registers = ControllerRegisters(self.plane, self.store)
-        self.controller = ControllerCore(core=core, rom=rom, ram=ram)
+        self.controller = ControllerCore(
+            core=core, rom=rom, ram=ram, registered_read=registered_read
+        )
         self.relay = ReportRelay(initial_slot_numbers=(ENDPOINT,), fifo_depth=128)
         self.tracker = ReportOpportunityTracker()
 
@@ -159,9 +161,11 @@ class SimTop(Elaboratable):
         return m
 
 
-def write_rtlil(path: Path, *, core: str, rom: bytes, ram: bytes) -> int:
+def write_rtlil(
+    path: Path, *, core: str, rom: bytes, ram: bytes, registered_read: bool = False
+) -> int:
     """Write the system as RTLIL for CXXRTL; return how many cells the fix touched."""
-    top = SimTop(core=core, rom=rom, ram=ram)
+    top = SimTop(core=core, rom=rom, ram=ram, registered_read=registered_read)
     # See cxxrtl_fix.py: without this the engine's field insertion is
     # mistranslated and every injected value loses all but its lowest bit.
     text, fixed = fix_signed_shifts(rtlil.convert(top, name="top", ports=top.ports()))

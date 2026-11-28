@@ -1,6 +1,7 @@
 """Run the controller firmware on the simulated core, end to end.
 
-    python tools/softcore/run_e2e.py [--core vexriscv-imc] [--optimise=-O1] [scenario ...]
+    python tools/softcore/run_e2e.py [--core vexriscv-imc] [--read direct] [--optimise=-O1]
+        [scenario ...]
 
 The simulated system is the real gateware and the real core (build_sim.py);
 the firmware is the image build_firmware.py made, loaded into the core's ROM
@@ -22,7 +23,7 @@ Scenarios (all by default):
                baud rates, with replies on and off.
 
 Each prints what it measured; the figures are also written to
-out/softcore/e2e/<core>/results.json. Times are clock cycles of the 60 MHz
+out/softcore/e2e/<build>/results.json. Times are clock cycles of the 60 MHz
 domain converted to microseconds; instruction counts are the core's own
 retirement signal, counted every cycle. A scenario that does not behave as
 described raises, so "all scenarios passed" means every check held.
@@ -40,7 +41,7 @@ import sys
 import time
 
 from build_firmware import Elf
-from build_sim import library_path
+from build_sim import READ_PATHS, build_name, library_path
 from common import OUT, REPO
 
 sys.path.insert(0, str(REPO / "src"))
@@ -85,11 +86,14 @@ def fixture(name: str) -> bytes:
 class Sim:
     """The simulator DLL, with the firmware loaded and a mouse to plug in."""
 
-    def __init__(self, core: str, optimise: str, *, console_divisor: int = 0) -> None:
+    def __init__(
+        self, core: str, optimise: str, *, read: str = "direct", console_divisor: int = 0
+    ) -> None:
         self.core = core
         self.optimise = optimise
+        self.read = read
         self.divisor = console_divisor or BAUD_DIVISOR
-        library = library_path(core, optimise)
+        library = library_path(core, optimise, read)
         if not library.exists():
             raise SystemExit(f"no simulator at {library}; run tools/softcore/build_sim.py first")
         self.lib = lib = ctypes.CDLL(str(library))
@@ -551,7 +555,7 @@ def scenario_throughput(sim: Sim, results: dict) -> None:
     for baud in (115_200, 460_800, 1_000_000, 3_000_000):
         for echo in (True, False):
             divisor = round(CLOCK_HZ / baud)
-            run = Sim(sim.core, sim.optimise, console_divisor=divisor)
+            run = Sim(sim.core, sim.optimise, read=sim.read, console_divisor=divisor)
             try:
                 boot_to_ready(run, {})
                 if not echo:
@@ -621,17 +625,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenarios", nargs="*", default=list(SCENARIOS))
     parser.add_argument("--core", default="vexriscv-imc", choices=sorted(CORES))
+    parser.add_argument("--read", default="direct", choices=READ_PATHS)
     parser.add_argument("--optimise", default="-O1")
     args = parser.parse_args()
 
-    out = OUT / "e2e" / args.core
+    out = OUT / "e2e" / build_name(args.core, args.read)
     out.mkdir(parents=True, exist_ok=True)
     path = out / "results.json"
     results: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     results["core"] = args.core
+    results["read_path"] = args.read
     for name in args.scenarios:
         print(f"{name}:", flush=True)
-        sim = Sim(args.core, args.optimise)
+        sim = Sim(args.core, args.optimise, read=args.read)
         try:
             started = time.monotonic()
             SCENARIOS[name](sim, results)

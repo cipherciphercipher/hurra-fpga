@@ -1,6 +1,6 @@
 """Build the whole-system simulator: gateware and core as compiled C++.
 
-    python tools/softcore/build_sim.py [--core vexriscv-imc] [--optimise -O1]
+    python tools/softcore/build_sim.py [--core vexriscv-imc] [--read direct] [--optimise=-O1]
 
 Amaranth's own simulator cannot run a Verilog core, so the simulated system
 (sim_top.py) is written out as RTLIL, joined with the core's Verilog by yosys
@@ -42,8 +42,17 @@ def cxxrtl_runtime() -> Path:
     return Path(spec.origin).parent / "share" / "include" / "backends" / "cxxrtl" / "runtime"
 
 
-def library_path(core: str, optimise: str = "-O1") -> Path:
-    return OUT / "sim" / core / f"sim{optimise}.dll"
+#: How PicoRV32 is given a memory word; see softcore_soc.ControllerCore.
+READ_PATHS = ("direct", "registered")
+
+
+def build_name(core: str, read: str = "direct") -> str:
+    """The directory name of one simulated build: the core, and its read path if not direct."""
+    return core if read == "direct" else f"{core}-{read}"
+
+
+def library_path(core: str, optimise: str = "-O1", read: str = "direct") -> Path:
+    return OUT / "sim" / build_name(core, read) / f"sim{optimise}.dll"
 
 
 #: The most the build may use, compiler included. The hierarchical model
@@ -51,14 +60,16 @@ def library_path(core: str, optimise: str = "-O1") -> Path:
 MEMORY_LIMIT_GB = 12
 
 
-def build(core: str, *, optimise: str = "-O1") -> Path:
+def build(core: str, *, optimise: str = "-O1", read: str = "direct") -> Path:
     below_normal_priority()
     limit_memory(MEMORY_LIMIT_GB)
-    work = OUT / "sim" / core
+    work = OUT / "sim" / build_name(core, read)
     work.mkdir(parents=True, exist_ok=True)
 
     started = time.monotonic()
-    write_rtlil(work / "sim_top.il", core=core, rom=b"", ram=b"")
+    write_rtlil(
+        work / "sim_top.il", core=core, rom=b"", ram=b"", registered_read=read == "registered"
+    )
     name, text = core_source(core)
     (work / name).write_text(text, encoding="utf-8", newline="\n")
     script = (
@@ -115,7 +126,7 @@ def build(core: str, *, optimise: str = "-O1") -> Path:
     else:
         print("the model is unchanged; reusing its object file", flush=True)
 
-    library = library_path(core, optimise)
+    library = library_path(core, optimise, read)
     compile_step(
         [
             "-shared",
@@ -131,9 +142,10 @@ def build(core: str, *, optimise: str = "-O1") -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", default="vexriscv-imc", choices=sorted(CORES))
+    parser.add_argument("--read", default="direct", choices=READ_PATHS)
     parser.add_argument("--optimise", default="-O1")
     args = parser.parse_args()
-    print(build(args.core, optimise=args.optimise))
+    print(build(args.core, optimise=args.optimise, read=args.read))
 
 
 if __name__ == "__main__":

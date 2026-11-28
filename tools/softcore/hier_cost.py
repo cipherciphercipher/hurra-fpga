@@ -56,9 +56,7 @@ def main() -> None:
     stat = read_stat(work / "stat.json")
     # yosys keys a module with a leading backslash and names an instance of it
     # without one.
-    modules = {
-        name.lstrip("\\"): cells_by_type(module) for name, module in stat["modules"].items()
-    }
+    modules = {name.lstrip("\\"): cells_by_type(module) for name, module in stat["modules"].items()}
     memo: dict[str, dict[str, int]] = {}
     rows = []
     for name in modules:
