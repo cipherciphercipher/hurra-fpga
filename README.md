@@ -277,6 +277,11 @@ those by hand; `tests/test_injection_wire.py` fails when they drift.
 
 `make -C firmware/mcxn947 DEMO=1 check` builds the bench image instead of the shipping one. It
 drifts a mouse cursor up and left at about 80 counts per second. Twenty seconds after boot it
+The host tests take any C11 compiler as `HOST_CC`, and a handful of the pytest modules compile
+firmware sources with whatever `cc` is on `PATH`, skipping themselves when there is none. Where
+no compiler is installed, `python3 -m pip install ziglang` provides one: `python3 -m ziglang cc`
+builds every MCXN947 host test with the Makefile's own warning flags.
+
 breaks the SPI link on purpose, runs recovery, breaks it again and leaves the fault monitor to
 repair it. Rebuild without `DEMO=1` before flashing a board anyone else will use.
 

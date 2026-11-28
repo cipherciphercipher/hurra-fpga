@@ -321,9 +321,11 @@ static uint8_t layout_relative_flags(const inj_session_t *s)
 // different numbers (HID_MOUSE_BUTTONS = 4, HID_PAD_KIND_BUTTONS = 7).
 static bool layout_has_buttons(const inj_session_t *s)
 {
-    const uint8_t buttons = (uint8_t)((s->device_class == INJ_DEVICE_CLASS_PAD)
-                                          ? HID_PAD_KIND_BUTTONS
-                                          : HID_MOUSE_BUTTONS);
+    // Each arm cast on its own: the two kinds are different enum types, and
+    // newer clang rejects mixing them in one conditional under -Werror.
+    const uint8_t buttons = (s->device_class == INJ_DEVICE_CLASS_PAD)
+                                ? (uint8_t)HID_PAD_KIND_BUTTONS
+                                : (uint8_t)HID_MOUSE_BUTTONS;
     for (uint8_t i = 0u; i < s->layout.field_count; ++i) {
         if (s->layout.fields[i].kind == buttons) {
             return true;
