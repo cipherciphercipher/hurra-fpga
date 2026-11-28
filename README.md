@@ -147,21 +147,53 @@ controller, a WCH CH32H417, on the same link contract.
 ### Console
 
 The console is USB CDC on the J11 Type-C connector (J17 is the probe), and it enumerates as
-`hurra-adapter` (VID:PID 1209:0001). It echoes input and prompts with `hurra> `. `help` lists
-the built-in commands, and `stats` prints link counters with the `km_*` tallies.
+`hurra-adapter` (VID:PID 1209:0001). To a person it echoes input and prompts with `hurra> `.
+`help` lists the built-in commands, and `stats` prints link counters with the `km_*` tallies.
 
 `km.*` and `pad.*` input is off at every boot, so those lines get `unknown command; try help`.
-Turn it on with `kmmode makcu` or `kmmode kmbox`:
+Turn it on with `kmmode makcu` or `kmmode kmbox`. From then on the far end is taken to be a
+program and is sent its protocol's bytes and nothing else: no echo of what it types, no
+`hurra> `, no banner when it opens the port, nothing for an empty line.
 
-| Mode | Accepted command | Refused command |
-|---|---|---|
-| `makcu` | `km.move(10,0)`, then `>>>` on the next line | `km.moveto(!noabsolute)`, then `>>>` |
-| `kmbox` | no reply | `km.moveto(!noabsolute)` |
+| Mode | Accepted command | Refused command | Prompt |
+|---|---|---|---|
+| `makcu` | `km.move(10,0)` and CR LF | `km.moveto(!noabsolute)` and CR LF | `>>> ` after every answer |
+| `kmbox` | nothing | `km.moveto(!noabsolute)` and CR LF | none |
 
-The `hurra> ` prompt follows every line in both modes. Replies use the command's namespace,
-`km.` or `pad.`. In `makcu` mode acknowledgements are on at boot; `km.echo(0)` silences them and
-`km.echo(1)` restores them. Refusals always print. A reply, or silence in `kmbox` mode, means
-the MCU accepted the command. Nothing on the link reports whether the PC saw the result.
+The built-in commands still work in both modes, typed blind, and `kmmode off` brings the echo
+and `hurra> ` back. Replies use the command's namespace, `km.` or `pad.`. In `makcu` mode
+acknowledgements are on at boot; `km.echo(0)` silences them and `km.echo(1)` restores them.
+Refusals always print. A reply, or silence in `kmbox` mode, means the MCU accepted the command.
+Nothing on the link reports whether the PC saw the result.
+
+A `makcu` host may end a line with `#` and up to ten digits, as in `km.lock_ml()#7`, to say it
+is waiting for the answer. A line so tagged is always answered, whatever `km.echo` says, and
+the tag follows the answer: a question gets its value alone (`0#7`), a command its
+acknowledgement (`km.left(1)#7`), a refusal its token (`km.moveto(!noabsolute)#7`). An answer
+is one line of at most 65 characters. Nothing the console prints is a line longer than 178,
+which is `stats` with every counter at ten digits.
+
+#### The MAKCU Python client
+
+The `makcu` package (2.3.1 on PyPI) looks for a serial port with VID:PID 1A86:55D3, which this
+console is not, so give it the port. It opens with nine binary bytes, which the console
+swallows, and `km.buttons(1)`, which is refused: the Cynthion has no button stream, and the
+client will report every button as up. Then switch `km.*` input on and acknowledgements off:
+
+```python
+makcu = create_controller(fallback_com_port="COM7")  # the hurra-adapter port
+makcu.transport.send_command("kmmode makcu")
+makcu.transport.send_command("km.echo(0)")
+time.sleep(0.05)  # let what the console said before this go by
+```
+
+`km.echo(0)` matters. The client takes the first line that arrives after a question as the
+answer to it, so with acknowledgements on, `move()` followed by `get_firmware_version()`
+returns `km.move(...)`. For the same reason, do not ask anything in the first moments after a
+refusal. The client's documentation gives tagged answers as `>>> #ID:response`; its code reads
+such a line as an empty answer and every lock as off, so the console answers in the form the
+code reads. All of this was checked by running the client's own code against a host build of
+this console, not on a board, and says nothing about how long an answer takes over USB.
 
 The MCU uploads the map as soon as it has compiled the device's report descriptor, so commands
 work on a mouse that has not moved, or a pad nobody has touched, since it was plugged in, and
