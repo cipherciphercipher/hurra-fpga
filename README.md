@@ -9,6 +9,18 @@ An optional NXP FRDM-MCXN947 on PMOD-A can add motion and clicks to a mouse's re
 a gamepad's sticks, driven by the `km.*` and `pad.*` serial commands that KMBox and MAKCU host
 tooling already sends.
 
+## This fork
+
+This fork is 23 commits on top of upstream `3102398` (v0.2.0). Held clicks are timed by a real
+clock, commands work on a mouse that has not moved yet, at most one injected report goes out
+per poll interval, commands leave in the order they were sent, moves follow a straight line,
+there are axis locks, and the console speaks to the MAKCU Python client in a form it can read.
+[REPORT.md](REPORT.md) says what was done, what was not, and how each part was checked.
+
+**None of it has been run on hardware.** Everything was checked in simulation, in host-built
+tests and by place-and-route with a toolchain other than the project's pinned one. Read the
+report before flashing anything built from this branch.
+
 ## Hardware
 
 You need a Cynthion r1.4 and a USB HID device that runs at Full or High Speed (check it
