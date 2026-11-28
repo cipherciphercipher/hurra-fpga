@@ -23,6 +23,7 @@ from hurra_cynthion.injection_wire import (
     AbsolutePayload,
     FrameError,
     MapEntryPayload,
+    PhysicalMaskPayload,
     RelativePayload,
     SequenceDisposition,
     classify_sequence,
@@ -276,6 +277,16 @@ EXPECTED_ENUMERATIONS = {
         "REJECTED": 2,
         "ABORTED": 3,
     },
+    "PHYSICAL_MASK_FLAG": {
+        "X_POSITIVE": 1,
+        "X_NEGATIVE": 2,
+        "Y_POSITIVE": 4,
+        "Y_NEGATIVE": 8,
+        "WHEEL_POSITIVE": 16,
+        "WHEEL_NEGATIVE": 32,
+        "PAN_POSITIVE": 64,
+        "PAN_NEGATIVE": 128,
+    },
     "RELATIVE_FLAG": {"X": 1, "Y": 2, "WHEEL": 4, "PAN": 8},
 }
 
@@ -347,7 +358,7 @@ def test_pack_slot_rejects_unknown_or_wrong_known_payload_lengths():
         (0x83, 6, 0x02, False),
         (0x84, 11, 0x10, False),
         (0x85, 11, 0x01, False),
-        (0x86, 11, 0x01, False),
+        # 0x86 PHYSICAL_MASK has no unassigned flag: all eight are axis locks.
         (0x87, 8, 0x20, False),
         (0x88, 13, 0x01, False),
         (0x89, 11, 0x80, False),
@@ -487,6 +498,28 @@ def test_structured_pack_rejects_unassigned_flags():
             pan=0,
             hold_reports=0,
         ).to_bytes()
+
+
+def test_physical_mask_carries_all_eight_axis_lock_flags():
+    # Every bit of PHYSICAL_MASK.flags is an axis lock, so none is rejected,
+    # and the byte sits where the gateware decodes it: payload offset 11.
+    for flags in (0x00, 0x01, 0x80, 0xA5, 0xFF):
+        payload = PhysicalMaskPayload(
+            lease_generation=0x1122,
+            map_generation=0x3344,
+            command_sequence=0x5566,
+            target_frame=0,
+            interface_number=9,
+            endpoint_number=10,
+            report_id=11,
+            flags=flags,
+            button_mask=0x8000_0000_0000_0001,
+        ).to_bytes()
+        assert payload[11] == flags
+        assert payload[12:20] == bytes([1, 0, 0, 0, 0, 0, 0, 0x80])
+        assert payload[20:] == bytes(6)
+        assert PhysicalMaskPayload.from_bytes(payload).flags == flags
+        assert unpack_slot(pack_slot(0x86, 7, payload)).payload == payload
 
 
 def test_map_entry_golden_payload():

@@ -382,10 +382,10 @@ static bool km_buttons(void *ctx, uint32_t mask, uint32_t hold_reports)
     return link_inject_request_buttons((uint64_t)mask, (uint16_t)hold);
 }
 
-static bool km_physical_mask(void *ctx, uint32_t mask)
+static bool km_physical_mask(void *ctx, uint32_t mask, uint8_t axis_locks)
 {
     (void)ctx;
-    return link_inject_request_physical_mask((uint64_t)mask);
+    return link_inject_request_physical_mask((uint64_t)mask, axis_locks);
 }
 
 static bool km_ready(void *ctx)
@@ -422,6 +422,13 @@ _Static_assert(KMCMD_PAD_LX == INJ_MAP_ENTRY_CHANNEL_LX && KMCMD_PAD_LY == INJ_M
                    KMCMD_PAD_HAT == INJ_MAP_ENTRY_CHANNEL_HAT &&
                    KMCMD_PAD_CHANNELS == LINK_PAD_CHANNELS,
                "kmcmd's pad channels must mirror the wire's MAP_ENTRY_CHANNEL");
+_Static_assert(KMCMD_LOCK_X_POSITIVE == INJ_PHYSICAL_MASK_FLAG_X_POSITIVE &&
+                   KMCMD_LOCK_X_NEGATIVE == INJ_PHYSICAL_MASK_FLAG_X_NEGATIVE &&
+                   KMCMD_LOCK_Y_POSITIVE == INJ_PHYSICAL_MASK_FLAG_Y_POSITIVE &&
+                   KMCMD_LOCK_Y_NEGATIVE == INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE &&
+                   KMCMD_LOCK_WHEEL_POSITIVE == INJ_PHYSICAL_MASK_FLAG_WHEEL_POSITIVE &&
+                   KMCMD_LOCK_WHEEL_NEGATIVE == INJ_PHYSICAL_MASK_FLAG_WHEEL_NEGATIVE,
+               "kmcmd's axis-lock bits must mirror the wire's PHYSICAL_MASK flags");
 
 static kmcmd_device_class_t km_device_class(void *ctx)
 {

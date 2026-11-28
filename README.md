@@ -179,16 +179,23 @@ and works on a stationary mouse too. A leading `.` stands for `km.`.
 | `km.wheel(n)` | Scrolls `n` notches, one per report. |
 | `km.pan(n)`, `km.tilt(n)` | Scrolls horizontally, one notch per report. |
 | `km.lock_ml(s)`, and `lock_mr`, `lock_mm`, `lock_ms1`, `lock_ms2` | `1` hides that real button from the PC. `0` passes it again. |
+| `km.lock_mx(s)`, and `lock_my`, `lock_mw` | `1` drops the mouse's own motion on that axis (X, Y or the wheel) on its way to the PC. `0` passes it again. Injected motion still gets through a locked axis. With no argument, answers `1` in `makcu` mode only when both directions are locked. |
+| `km.lock_mx+(s)`, `km.lock_mx-(s)`, and the same for `my` and `mw` | Locks one direction only. `+` is rightward, downward, or the wheel rolled away from you; `-` is the opposite. |
 | `km.version()` | Answers `km.version(hurra-mcxn947 kmcmd 1)`. |
 
-Injection adds to the mouse's own motion and has no motion mask, so absolute moves and axis
-locks are refused. Button locks work. The Cynthion clones keyboards but cannot type on them.
+Injection adds to the mouse's own motion, so absolute moves are refused. Button and axis locks
+work, and one frame carries both sets, so they can be combined freely. Like held buttons, locks
+do not survive the mouse being replugged or the MCU link dropping: both ends start again with
+nothing locked, so send them again. A lock on an axis the
+mouse does not have, such as the wheel of a wheel-less mouse, is accepted and does nothing. The
+link also defines a lock pair for horizontal scroll (the `PAN` flags of `PHYSICAL_MASK` in
+`protocol/report_injection_wire.json`), which no console command reaches. The Cynthion clones
+keyboards but cannot type on them.
 
 | Refusal | Commands |
 |---|---|
 | `noabsolute` | `moveto`, `silent` |
 | `nopos` | `getpos`, `screen` |
-| `noaxismask` | `lock_mx`, `lock_my`, `lock_mw`, `lock_mx+`, `lock_mx-`, `lock_my+`, `lock_my-`, `lock_mw+`, `lock_mw-` |
 | `nocatch` | `catch_ml`, `catch_mr`, `catch_mm`, `catch_ms1`, `catch_ms2` |
 | `nokeyboard` | `press`, `down`, `up`, `string`, `isdown`, `disable`, `mask`, `remap`, `keyboard`, `init` |
 | `nostream` | `buttons`, `axis`, `mouse`, `mo` |
@@ -269,6 +276,11 @@ make -C firmware/mcxn947 test  # MCXN947 host tests; a C compiler and python3 on
 make firmware-test             # CH32H417 host tests; a C compiler only
 ```
 
+The host tests take any C11 compiler as `HOST_CC`, and a handful of the pytest modules compile
+firmware sources with whatever `cc` is on `PATH`, skipping themselves when there is none. Where
+no compiler is installed, `python3 -m pip install ziglang` provides one: `python3 -m ziglang cc`
+builds every MCXN947 host test with the Makefile's own warning flags.
+
 The MCU link's wire format lives in `protocol/report_injection_wire.json`. Edit the JSON and run
 `tools/generate_report_injection_wire.py` with the interpreter that has the `dev` extra (it
 formats its output with that environment's `ruff`), which rewrites
@@ -277,11 +289,6 @@ those by hand; `tests/test_injection_wire.py` fails when they drift.
 
 `make -C firmware/mcxn947 DEMO=1 check` builds the bench image instead of the shipping one. It
 drifts a mouse cursor up and left at about 80 counts per second. Twenty seconds after boot it
-The host tests take any C11 compiler as `HOST_CC`, and a handful of the pytest modules compile
-firmware sources with whatever `cc` is on `PATH`, skipping themselves when there is none. Where
-no compiler is installed, `python3 -m pip install ziglang` provides one: `python3 -m ziglang cc`
-builds every MCXN947 host test with the Makefile's own warning flags.
-
 breaks the SPI link on purpose, runs recovery, breaks it again and leaves the fault monitor to
 repair it. Rebuild without `DEMO=1` before flashing a board anyone else will use.
 

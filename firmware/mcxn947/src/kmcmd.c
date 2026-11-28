@@ -33,6 +33,10 @@ static uint32_t s_buttons;
 // this, not against s_buttons, so an explicit release still goes out.
 static uint32_t s_buttons_sent;
 static uint32_t s_physical;
+// Which of the real device's own motion is suppressed: kmcmd_axis_lock_t bits.
+// It rides in the same frame as s_physical, so every lock command, button or
+// axis, re-sends both.
+static uint8_t s_axis_locks;
 
 // Held pad vector: the mirror of s_buttons for ABSOLUTE. Bit k of the mask
 // holds channel k at s_abs_values[k]; every edit re-sends the whole vector,
@@ -176,6 +180,7 @@ typedef enum {
     CMD_WHEEL,
     CMD_PAN,
     CMD_LOCK_BUTTON,
+    CMD_LOCK_AXIS,  // lock_mx / lock_my / lock_mw and their + / - forms
     CMD_VERSION,
     CMD_ECHO,
     // pad.* namespace
@@ -190,7 +195,8 @@ typedef enum {
 
 typedef struct {
     cmd_kind_t kind;
-    uint32_t button;      // CMD_BUTTON / CMD_LOCK_BUTTON: the bit; CMD_PAD_AXIS: the channel
+    uint32_t button;      // CMD_BUTTON / CMD_LOCK_BUTTON: the bit; CMD_PAD_AXIS: the channel;
+                          // CMD_LOCK_AXIS: the kmcmd_axis_lock_t bits the name covers
     const char *reason;   // CMD_REFUSE: why
 } classified_t;
 
@@ -206,21 +212,14 @@ typedef enum {
 static bool classify_refusal(const char *name, classified_t *out)
 {
     // No absolute positioning: injection is additive (candidate = real_delta +
-    // injected), nothing on this link reports the cursor position, and there is
-    // no motion mask with which to override the physical delta.
+    // injected) and nothing on this link reports the cursor position, so an
+    // absolute target has nothing to be measured from.
     if (streq(name, "moveto") || streq(name, "silent")) {
         out->reason = "noabsolute";
         return true;
     }
     if (streq(name, "getpos") || streq(name, "screen")) {
         out->reason = "nopos";
-        return true;
-    }
-    // PHYSICAL_MASK is buttons-only; there is no axis or wheel mask.
-    if (streq(name, "lock_mx") || streq(name, "lock_my") || streq(name, "lock_mw") ||
-        streq(name, "lock_mx+") || streq(name, "lock_mx-") || streq(name, "lock_my+") ||
-        streq(name, "lock_my-") || streq(name, "lock_mw+") || streq(name, "lock_mw-")) {
-        out->reason = "noaxismask";
         return true;
     }
     // Catch needs the device to divert a physical event away from the PC. The
@@ -257,6 +256,34 @@ static bool classify_refusal(const char *name, classified_t *out)
         streq(name, "device") || streq(name, "info") || streq(name, "help")) {
         out->reason = "nodevice";
         return true;
+    }
+    return false;
+}
+
+// Axis-lock targets. The bare name locks the whole axis; a `+` or `-` suffix
+// is part of the NAME (split_call admits both characters for exactly this)
+// and locks that direction only.
+static bool classify_axis_lock(const char *name, classified_t *out)
+{
+    static const struct {
+        const char *name;
+        uint8_t bits;
+    } locks[] = {
+        {"lock_mx", KMCMD_LOCK_X_POSITIVE | KMCMD_LOCK_X_NEGATIVE},
+        {"lock_mx+", KMCMD_LOCK_X_POSITIVE},
+        {"lock_mx-", KMCMD_LOCK_X_NEGATIVE},
+        {"lock_my", KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE},
+        {"lock_my+", KMCMD_LOCK_Y_POSITIVE},
+        {"lock_my-", KMCMD_LOCK_Y_NEGATIVE},
+        {"lock_mw", KMCMD_LOCK_WHEEL_POSITIVE | KMCMD_LOCK_WHEEL_NEGATIVE},
+        {"lock_mw+", KMCMD_LOCK_WHEEL_POSITIVE},
+        {"lock_mw-", KMCMD_LOCK_WHEEL_NEGATIVE},
+    };
+    for (uint32_t i = 0u; i < sizeof(locks) / sizeof(locks[0]); ++i) {
+        if (streq(name, locks[i].name)) {
+            out->button = locks[i].bits;
+            return true;
+        }
     }
     return false;
 }
@@ -303,6 +330,8 @@ static classified_t classify(const char *name)
     } else if (streq(name, "lock_ms2")) {
         out.kind = CMD_LOCK_BUTTON;
         out.button = (uint32_t)KMCMD_BUTTON_SIDE2;
+    } else if (classify_axis_lock(name, &out)) {
+        out.kind = CMD_LOCK_AXIS;
     } else if (streq(name, "version")) {
         out.kind = CMD_VERSION;
     } else if (streq(name, "echo")) {
@@ -791,8 +820,60 @@ static void handle_lock_button(reply_t *reply, const char *name, uint32_t bit, c
         emit_ack(reply, name, args, count);
         return;
     }
-    if (s_ops.physical_mask == NULL || !s_ops.physical_mask(s_ops.ctx, s_physical)) {
+    if (s_ops.physical_mask == NULL ||
+        !s_ops.physical_mask(s_ops.ctx, s_physical, s_axis_locks)) {
         s_physical = previous;
+        s_dropped++;
+        emit_refusal(reply, name, "busy");
+        return;
+    }
+    note_accepted();
+    emit_ack(reply, name, args, count);
+}
+
+// lock_mx(s) and its relatives: `bits` is what the name covers -- both
+// directions for the bare axis, one for a `+` or `-` form. 1 sets them and 0
+// clears them, leaving every other lock as it was; the frame then carries the
+// whole of both sets, exactly as a button lock's does. Bare: 1 only when every
+// direction the name covers is locked, so `lock_mx()` answers 0 for an axis
+// held in one direction and `lock_mx+()` says which.
+static void handle_lock_axis(reply_t *reply, const char *name, uint8_t bits, const int32_t *args,
+                             uint32_t count)
+{
+    if (count < 1u) {
+        note_accepted();
+        if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
+            emit_value(reply, name, ((s_axis_locks & bits) == bits) ? 1 : 0);
+        }
+        return;
+    }
+    if (args[0] != 0 && args[0] != 1) {
+        emit_refusal(reply, name, "badstate");
+        return;
+    }
+    const char *blocked = sink_blocked(s_ops.physical_mask != NULL, false);
+    if (blocked != NULL) {
+        emit_refusal(reply, name, blocked);
+        return;
+    }
+
+    const uint8_t previous = s_axis_locks;
+    if (args[0] == 1) {
+        s_axis_locks = (uint8_t)(s_axis_locks | bits);
+    } else {
+        s_axis_locks = (uint8_t)(s_axis_locks & (uint8_t)~bits);
+    }
+    if (s_axis_locks == previous) {
+        // As in handle_button: the engine could only ack it with a redundant report.
+        note_accepted();
+        emit_ack(reply, name, args, count);
+        return;
+    }
+    if (s_ops.physical_mask == NULL ||
+        !s_ops.physical_mask(s_ops.ctx, s_physical, s_axis_locks)) {
+        // Rolled back for the reason handle_button gives: the mirror must never
+        // run ahead of what the FPGA holds.
+        s_axis_locks = previous;
         s_dropped++;
         emit_refusal(reply, name, "busy");
         return;
@@ -1040,6 +1121,9 @@ kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size)
         case CMD_LOCK_BUTTON:
             handle_lock_button(&out, name, command.button, args, count);
             break;
+        case CMD_LOCK_AXIS:
+            handle_lock_axis(&out, name, (uint8_t)command.button, args, count);
+            break;
         case CMD_PAD_AXIS:
             handle_pad_axis(&out, name, command.button, args, count);
             break;
@@ -1201,6 +1285,7 @@ void kmcmd_set_link(bool up)
     s_buttons = 0u;
     s_buttons_sent = 0u;
     s_physical = 0u;
+    s_axis_locks = 0u;
     s_abs_mask = 0u;
     s_abs_hold_pending = false;
     memset(s_abs_values, 0, sizeof(s_abs_values));
@@ -1232,6 +1317,7 @@ void kmcmd_init(const kmcmd_ops_t *ops)
     s_buttons = 0u;
     s_buttons_sent = 0u;
     s_physical = 0u;
+    s_axis_locks = 0u;
     s_abs_mask = 0u;
     s_abs_hold_pending = false;
     memset(s_abs_values, 0, sizeof(s_abs_values));

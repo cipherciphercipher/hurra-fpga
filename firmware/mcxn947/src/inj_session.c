@@ -43,6 +43,9 @@ static void begin_upload(inj_session_t *s, uint8_t endpoint_number, uint8_t repo
     s->entry_count = inj_map_build_entries(&s->layout, &target, s->entries);
     s->entries_crc32 = inj_map_entries_crc32(s->entries, s->entry_count);
     s->entry_cursor = 0u;
+    // A new map starts every layout's state from zero in the FPGA, locks
+    // included, and every road to INJECTING runs through here.
+    s->axis_locks_sent = 0u;
     s->phase = INJ_PHASE_SEND_BEGIN;
 }
 
@@ -317,6 +320,32 @@ static uint8_t layout_relative_flags(const inj_session_t *s)
     return flags;
 }
 
+// The PHYSICAL_MASK axis-lock bits this session's map can honour: both
+// directions of every relative axis the mouse layout carries. A pad has no
+// relative axes, so nothing there can be locked.
+static uint8_t layout_axis_locks(const inj_session_t *s)
+{
+    if (s->device_class != INJ_DEVICE_CLASS_MOUSE) {
+        return 0u;
+    }
+    uint8_t locks = 0u;
+    if ((s->layout.axes & HID_MOUSE_AXIS_BIT(HID_MOUSE_X)) != 0u) {
+        locks |= (uint8_t)(INJ_PHYSICAL_MASK_FLAG_X_POSITIVE | INJ_PHYSICAL_MASK_FLAG_X_NEGATIVE);
+    }
+    if ((s->layout.axes & HID_MOUSE_AXIS_BIT(HID_MOUSE_Y)) != 0u) {
+        locks |= (uint8_t)(INJ_PHYSICAL_MASK_FLAG_Y_POSITIVE | INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE);
+    }
+    if ((s->layout.axes & HID_MOUSE_AXIS_BIT(HID_MOUSE_WHEEL)) != 0u) {
+        locks |= (uint8_t)(INJ_PHYSICAL_MASK_FLAG_WHEEL_POSITIVE |
+                           INJ_PHYSICAL_MASK_FLAG_WHEEL_NEGATIVE);
+    }
+    if ((s->layout.axes & HID_MOUSE_AXIS_BIT(HID_MOUSE_PAN)) != 0u) {
+        locks |= (uint8_t)(INJ_PHYSICAL_MASK_FLAG_PAN_POSITIVE |
+                           INJ_PHYSICAL_MASK_FLAG_PAN_NEGATIVE);
+    }
+    return locks;
+}
+
 // Both classes keep their button runs at the same kind number's meaning but
 // different numbers (HID_MOUSE_BUTTONS = 4, HID_PAD_KIND_BUTTONS = 7).
 static bool layout_has_buttons(const inj_session_t *s)
@@ -473,12 +502,14 @@ bool inj_session_request_buttons(inj_session_t *s, uint64_t mask, uint16_t hold_
     return true;
 }
 
-bool inj_session_request_physical_mask(inj_session_t *s, uint64_t button_mask)
+bool inj_session_request_physical_mask(inj_session_t *s, uint64_t button_mask,
+                                       uint8_t axis_locks)
 {
     if (!request_slot_free(s)) {
         return false;
     }
     s->req_button_mask = button_mask;
+    s->req_axis_locks = axis_locks;
     s->req_pending = INJ_SESSION_REQ_PHYSICAL_MASK;
     return true;
 }
@@ -588,7 +619,22 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
                 return true;
             }
 
-            if (kind != INJ_SESSION_REQ_RELATIVE && !layout_has_buttons(s)) {
+            // A mask's axis locks, cut down to the axes this map carries. A
+            // lock on one it lacks is dropped here, visibly, as an unmapped
+            // wheel step is below. A mask also has something to say when it
+            // only RELEASES locks the FPGA is still holding.
+            uint8_t axis_locks = 0u;
+            bool mask_changes_locks = false;
+            if (kind == INJ_SESSION_REQ_PHYSICAL_MASK) {
+                axis_locks = (uint8_t)(s->req_axis_locks & layout_axis_locks(s));
+                if (axis_locks != s->req_axis_locks) {
+                    s->axis_drops++;
+                }
+                mask_changes_locks = axis_locks != 0u || s->axis_locks_sent != 0u;
+            }
+
+            if (kind != INJ_SESSION_REQ_RELATIVE && !layout_has_buttons(s) &&
+                !mask_changes_locks) {
                 // Nothing in the map for a button state or mask to act on.
                 // Dropped here and counted rather than refused at request
                 // time: kmcmd reads a refusal as "not now" and would retry it
@@ -625,9 +671,11 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
                 mask.interface_number = header.interface_number;
                 mask.endpoint_number = header.endpoint_number;
                 mask.report_id = header.report_id;
+                mask.flags = axis_locks;
                 mask.button_mask = s->req_button_mask;
                 (void)inj_build_physical_mask(slot, next_frame_seq(s), &mask);
                 s->command_sequence = header.command_sequence;
+                s->axis_locks_sent = axis_locks;
                 s->requests_sent++;
                 return true;
             }

@@ -11,8 +11,8 @@
 // tooling is the caller and cannot be changed to suit us -- so every accepted
 // spelling in these cases is one a real host is documented to send. The
 // refusals matter just as much: this device physically cannot express an
-// absolute cursor move or an axis lock, and a parser that accepted those
-// silently would report success for motion that never happens.
+// absolute cursor move, and a parser that accepted one silently would report
+// success for motion that never happens.
 
 #include <assert.h>
 #include <stdbool.h>
@@ -42,6 +42,7 @@ static uint32_t g_mask_hold[SINK_MAX];
 static uint32_t g_mask_count;
 
 static uint32_t g_physical_masks[SINK_MAX];
+static uint8_t g_physical_axis_locks[SINK_MAX];
 static uint32_t g_physical_count;
 
 static uint8_t g_abs_masks[SINK_MAX];
@@ -84,10 +85,15 @@ static bool sink_buttons(void *ctx, uint32_t mask, uint32_t hold_reports)
     return true;
 }
 
-static bool sink_physical_mask(void *ctx, uint32_t mask)
+static bool sink_physical_mask(void *ctx, uint32_t mask, uint8_t axis_locks)
 {
     (void)ctx;
+    if (g_refuse_after == 0u) {
+        return false;
+    }
+    g_refuse_after--;
     if (g_physical_count < SINK_MAX) {
+        g_physical_axis_locks[g_physical_count] = axis_locks;
         g_physical_masks[g_physical_count++] = mask;
     }
     return true;
@@ -142,6 +148,7 @@ static void setup(void)
     memset(g_mask_hold, 0, sizeof(g_mask_hold));
     g_mask_count = 0u;
     memset(g_physical_masks, 0, sizeof(g_physical_masks));
+    memset(g_physical_axis_locks, 0, sizeof(g_physical_axis_locks));
     g_physical_count = 0u;
     memset(g_abs_masks, 0, sizeof(g_abs_masks));
     memset(g_abs_values, 0, sizeof(g_abs_values));
@@ -401,7 +408,8 @@ static void test_mouse_commands_are_refused_on_a_device_with_no_mouse(void)
     g_ready = false;
 
     const char *commands[] = {
-        "km.move(10,10)", "km.wheel(1)", "km.left(1)", "km.click(1)", "km.lock_ml(1)",
+        "km.move(10,10)", "km.wheel(1)", "km.left(1)",    "km.click(1)",
+        "km.lock_ml(1)",  "km.lock_mx(1)", "km.lock_my-(1)",
     };
     for (size_t i = 0u; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         assert(line(commands[i]) == KMCMD_HANDLED);
@@ -505,11 +513,10 @@ static void test_bezier_arguments_are_accepted_as_a_straight_line(void)
     assert(total_dy() == 50);
 }
 
-// Constraint that cannot be engineered around: the wire has RELATIVE (additive)
-// and PHYSICAL_MASK (buttons only, per protocol/report_injection_wire.json).
-// There is no motion mask and no absolute-position command, and nothing on this
-// link ever reports where the cursor is -- so moveto() and getpos() are not
-// approximable. They must fail loudly.
+// Constraint that cannot be engineered around: the wire's motion command is
+// RELATIVE (additive). There is no absolute-position command, and nothing on
+// this link ever reports where the cursor is -- so moveto() and getpos() are
+// not approximable. They must fail loudly.
 static void test_absolute_move_is_refused(void)
 {
     setup();
@@ -787,14 +794,14 @@ static void test_move_and_wheel_share_a_step(void)
 
 // --- locks --------------------------------------------------------------------
 
-// Button locks map onto PHYSICAL_MASK, which the contract defines as
-// buttons-only (a u64 button_mask and nothing else).
+// Button locks map onto PHYSICAL_MASK's button mask.
 static void test_button_locks_reach_the_physical_mask(void)
 {
     setup();
     assert(line("km.lock_ml(1)") == KMCMD_HANDLED);
     assert(g_physical_count == 1u);
     assert(g_physical_masks[0] == KMCMD_BUTTON_LEFT);
+    assert(g_physical_axis_locks[0] == 0u);
 
     assert(line("km.lock_mr(1)") == KMCMD_HANDLED);
     assert(g_physical_masks[1] == (KMCMD_BUTTON_LEFT | KMCMD_BUTTON_RIGHT));
@@ -803,23 +810,215 @@ static void test_button_locks_reach_the_physical_mask(void)
     assert(g_physical_masks[2] == KMCMD_BUTTON_RIGHT);
 }
 
-// The other half of constraint 2. PHYSICAL_MASK has no motion field, so an
-// axis lock is not implementable and must not report success. This is the case
-// most likely to be "fixed" later by someone inventing a wire feature, which
-// is exactly why it is pinned.
-static void test_axis_locks_are_refused(void)
+// Axis locks used to be refused (`noaxismask`): PHYSICAL_MASK had no motion
+// field, and a parser that accepted them would have reported success for a
+// lock that never happened. The contract now defines its flags byte as a lock
+// bit per direction of each relative axis, and the engine implements it
+// (tests/test_axis_lock.py), so the nine documented names are real commands.
+// What is pinned here is the mapping from each name to its bits.
+static void test_each_axis_lock_name_sets_exactly_its_bits(void)
 {
-    const char *const axis_locks[] = {
-        "km.lock_mx(1)", "km.lock_my(1)",  "km.lock_mw(1)",
-        "km.lock_mx+(1)", "km.lock_my-(1)", "km.lock_mw+(1)",
+    static const struct {
+        const char *command;
+        uint8_t bits;
+    } cases[] = {
+        {"km.lock_mx(1)", KMCMD_LOCK_X_POSITIVE | KMCMD_LOCK_X_NEGATIVE},
+        {"km.lock_mx+(1)", KMCMD_LOCK_X_POSITIVE},
+        {"km.lock_mx-(1)", KMCMD_LOCK_X_NEGATIVE},
+        {"km.lock_my(1)", KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE},
+        {"km.lock_my+(1)", KMCMD_LOCK_Y_POSITIVE},
+        {"km.lock_my-(1)", KMCMD_LOCK_Y_NEGATIVE},
+        {"km.lock_mw(1)", KMCMD_LOCK_WHEEL_POSITIVE | KMCMD_LOCK_WHEEL_NEGATIVE},
+        {"km.lock_mw+(1)", KMCMD_LOCK_WHEEL_POSITIVE},
+        {"km.lock_mw-(1)", KMCMD_LOCK_WHEEL_NEGATIVE},
     };
-    for (uint32_t i = 0u; i < sizeof(axis_locks) / sizeof(axis_locks[0]); ++i) {
+    for (uint32_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         setup();
-        assert(line(axis_locks[i]) == KMCMD_HANDLED);
-        assert(replied("!"));
-        assert(g_physical_count == 0u);
-        assert(kmcmd_refused() == 1u);
+        assert(line(cases[i].command) == KMCMD_HANDLED);
+        assert(strstr(g_reply, "(!") == NULL);
+        assert(replied(">>>"));
+        assert(g_physical_count == 1u);
+        assert(g_physical_axis_locks[0] == cases[i].bits);
+        assert(g_physical_masks[0] == 0u);  // a lock on motion hides no button
+        assert(kmcmd_refused() == 0u && kmcmd_accepted() == 1u);
+        // No motion, no button state: a lock is not an injection.
+        assert(g_step_count == 0u && g_mask_count == 0u && !kmcmd_pending());
     }
+
+    // The bit values are the wire's (usb_console.c static-asserts the two
+    // against each other; this pins kmcmd's own side of that).
+    assert(KMCMD_LOCK_X_POSITIVE == 1 && KMCMD_LOCK_X_NEGATIVE == 2);
+    assert(KMCMD_LOCK_Y_POSITIVE == 4 && KMCMD_LOCK_Y_NEGATIVE == 8);
+    assert(KMCMD_LOCK_WHEEL_POSITIVE == 16 && KMCMD_LOCK_WHEEL_NEGATIVE == 32);
+}
+
+// The locks are state, as the button mask is: each command edits its own bits
+// and the sink sees the whole set every time.
+static void test_axis_locks_accumulate_and_release_by_direction(void)
+{
+    setup();
+    line("km.lock_mx(1)");
+    line("km.lock_my-(1)");
+    assert(g_physical_count == 2u);
+    assert(g_physical_axis_locks[1] ==
+           (KMCMD_LOCK_X_POSITIVE | KMCMD_LOCK_X_NEGATIVE | KMCMD_LOCK_Y_NEGATIVE));
+
+    // Releasing one direction of a fully locked axis leaves the other held.
+    assert(line("km.lock_mx+(0)") == KMCMD_HANDLED);
+    assert(g_physical_axis_locks[2] == (KMCMD_LOCK_X_NEGATIVE | KMCMD_LOCK_Y_NEGATIVE));
+
+    // Releasing the whole axis clears whatever of it is left, and only that.
+    assert(line("km.lock_mx(0)") == KMCMD_HANDLED);
+    assert(g_physical_axis_locks[3] == KMCMD_LOCK_Y_NEGATIVE);
+
+    assert(line("km.lock_my(0)") == KMCMD_HANDLED);
+    assert(g_physical_count == 5u);
+    assert(g_physical_axis_locks[4] == 0u);  // zero is a real command: the release
+}
+
+// One frame carries both sets, so a button lock must restate the axis locks
+// and an axis lock the button mask, or each would silently undo the other.
+static void test_button_and_axis_locks_travel_together(void)
+{
+    setup();
+    line("km.lock_ml(1)");
+    line("km.lock_my(1)");
+    assert(g_physical_count == 2u);
+    assert(g_physical_masks[1] == KMCMD_BUTTON_LEFT);
+    assert(g_physical_axis_locks[1] == (KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE));
+
+    line("km.lock_mr(1)");
+    assert(g_physical_masks[2] == (KMCMD_BUTTON_LEFT | KMCMD_BUTTON_RIGHT));
+    assert(g_physical_axis_locks[2] == (KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE));
+
+    line("km.lock_my(0)");
+    assert(g_physical_masks[3] == (KMCMD_BUTTON_LEFT | KMCMD_BUTTON_RIGHT));
+    assert(g_physical_axis_locks[3] == 0u);
+}
+
+static void test_unchanged_axis_lock_is_acked_without_a_frame(void)
+{
+    setup();
+    assert(line("km.lock_mx(0)") == KMCMD_HANDLED);  // never locked
+    assert(g_physical_count == 0u);
+    assert(strstr(g_reply, "(!") == NULL);
+
+    line("km.lock_mx(1)");
+    assert(g_physical_count == 1u);
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
+    assert(line("km.lock_mx+(1)") == KMCMD_HANDLED);  // already covered by the axis lock
+    assert(g_physical_count == 1u);
+    assert(strstr(g_reply, "(!") == NULL);
+}
+
+// A bare getter answers 1 only when everything the name covers is locked, and
+// emits nothing.
+static void test_axis_lock_getters_answer_the_held_state(void)
+{
+    setup();
+    assert(line("km.lock_mx()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(0)"));
+    assert(line("km.lock_mx-()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx-(0)"));
+
+    line("km.lock_mx-(1)");
+    const uint32_t before = g_physical_count;
+    assert(line("km.lock_mx-()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx-(1)"));
+    assert(line("km.lock_mx+()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx+(0)"));
+    assert(line("km.lock_mx()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(0)"));  // only half of the axis is held
+
+    line("km.lock_mx+(1)");
+    assert(line("km.lock_mx()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(1)"));
+    assert(line("km.lock_my()") == KMCMD_HANDLED);
+    assert(replied("km.lock_my(0)"));
+    assert(g_physical_count == before + 1u);  // the one setter; queries emit nothing
+}
+
+static void test_axis_lock_rejects_a_bad_state_and_rolls_back_a_refusal(void)
+{
+    setup();
+    assert(line("km.lock_mx(2)") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(!badstate)"));
+    assert(line("km.lock_mx(-1)") == KMCMD_HANDLED);
+    assert(replied("badstate"));
+    assert(g_physical_count == 0u);
+
+    // A refusing sink: the one-deep queue is busy. The mirror must not run
+    // ahead of the FPGA, so the next edit carries only what was really sent.
+    line("km.lock_my(1)");
+    g_refuse_after = 0u;
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
+    assert(replied("busy"));
+    assert(kmcmd_dropped() == 1u);
+    g_refuse_after = 0xFFFFFFFFu;
+    assert(line("km.lock_mx()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(0)"));
+    assert(line("km.lock_mw+(1)") == KMCMD_HANDLED);
+    assert(g_physical_axis_locks[g_physical_count - 1u] ==
+           (KMCMD_LOCK_Y_POSITIVE | KMCMD_LOCK_Y_NEGATIVE | KMCMD_LOCK_WHEEL_POSITIVE));
+}
+
+// The same gates as every other km.* setter: a pad has no relative axes to
+// lock, a session that is not up cannot hold one, and an unwired op is a build
+// problem. A getter needs none of them.
+static void test_axis_locks_obey_the_device_and_ready_gates(void)
+{
+    setup();
+    g_device_class = KMCMD_DEVICE_PAD;
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(!nomouse)"));
+
+    setup();
+    g_device_class = KMCMD_DEVICE_UNKNOWN;
+    g_ready = false;
+    assert(line("km.lock_my+(1)") == KMCMD_HANDLED);
+    assert(replied("km.lock_my+(!notready)"));
+    assert(line("km.lock_my+()") == KMCMD_HANDLED);
+    assert(replied("km.lock_my+(0)"));
+    assert(g_physical_count == 0u);
+
+    const kmcmd_ops_t no_mask = {
+        .relative = sink_relative,
+        .buttons = sink_buttons,
+        .ready = sink_ready,
+        .device_class = sink_device_class,
+    };
+    g_device_class = KMCMD_DEVICE_MOUSE;
+    g_ready = true;
+    kmcmd_init(&no_mask);
+    kmcmd_set_mode(KMCMD_MODE_MAKCU);
+    assert(line("km.lock_mw(1)") == KMCMD_HANDLED);
+    assert(replied("km.lock_mw(!nosink)"));
+
+    // KMBox mode: silent on success, audible on refusal, like every setter.
+    setup();
+    kmcmd_set_mode(KMCMD_MODE_KMBOX);
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);
+    assert(g_reply[0] == '\0');
+    assert(g_physical_count == 1u);
+    assert(line("km.lock_mx(7)") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(!badstate)"));
+}
+
+// The link dropping voids the locks exactly as it voids the button mask: the
+// FPGA's session is gone, so the mirror must not claim they are still held.
+static void test_link_loss_clears_the_axis_locks(void)
+{
+    setup();
+    line("km.lock_mx(1)");
+    line("km.lock_ml(1)");
+    kmcmd_set_link(false);
+    kmcmd_set_link(true);
+    assert(line("km.lock_mx()") == KMCMD_HANDLED);
+    assert(replied("km.lock_mx(0)"));
+    const uint32_t before = g_physical_count;
+    assert(line("km.lock_mx(1)") == KMCMD_HANDLED);  // a change again: it goes out
+    assert(g_physical_count == before + 1u);
+    assert(g_physical_masks[before] == 0u);  // and the button lock went with the link too
 }
 
 // catch_<target> requires the device to divert a physical event to the host
@@ -1257,7 +1456,7 @@ static void test_counters_separate_accepted_from_refused(void)
     assert(kmcmd_refused() == 0u);
 
     line("km.moveto(1,1)");
-    line("km.lock_mx(1)");
+    line("km.getpos()");
     assert(kmcmd_refused() == 2u);
     assert(kmcmd_accepted() == 2u);
 }
@@ -1304,7 +1503,14 @@ int main(void)
     test_move_and_wheel_share_a_step();
 
     test_button_locks_reach_the_physical_mask();
-    test_axis_locks_are_refused();
+    test_each_axis_lock_name_sets_exactly_its_bits();
+    test_axis_locks_accumulate_and_release_by_direction();
+    test_button_and_axis_locks_travel_together();
+    test_unchanged_axis_lock_is_acked_without_a_frame();
+    test_axis_lock_getters_answer_the_held_state();
+    test_axis_lock_rejects_a_bad_state_and_rolls_back_a_refusal();
+    test_axis_locks_obey_the_device_and_ready_gates();
+    test_link_loss_clears_the_axis_locks();
     test_catch_is_refused();
     test_keyboard_commands_are_refused();
 

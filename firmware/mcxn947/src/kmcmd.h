@@ -24,16 +24,19 @@
 //
 // The FPGA offers RELATIVE (additive: candidate = real_delta + injected),
 // BUTTON_STATE (a u64 injected button mask plus hold_reports), PHYSICAL_MASK
-// (a u64 button mask and NOTHING ELSE -- there is no motion mask) and CLEAR.
-// Three consequences run through everything below:
+// (a u64 button mask, and a lock bit for each direction of each relative axis)
+// and CLEAR. Three consequences run through everything below:
 //
 //   * Absolute positioning is not expressible. `moveto()` and `getpos()` are
-//     refused rather than approximated: injection is additive, nothing on this
-//     link ever reports the cursor position, and there is no motion mask to
-//     suppress the physical delta an absolute move would have to override.
-//   * Axis locks are not expressible, for the same missing motion mask.
-//     `lock_mx` and friends are refused; `lock_ml` and the other button locks
-//     map onto PHYSICAL_MASK and work.
+//     refused rather than approximated: injection is additive, and nothing on
+//     this link ever reports the cursor position, so there is no "here" for
+//     an absolute move to start from.
+//   * Locks are PHYSICAL_MASK, all of them. `lock_ml` and the other button
+//     locks set its button mask; `lock_mx`, `lock_my`, `lock_mw` and their
+//     `+` / `-` forms set its axis-lock bits, which make the engine drop the
+//     real device's own motion in that direction while injected motion still
+//     passes. The frame carries both sets whole, so every lock command
+//     re-sends both.
 //   * There is no per-command ack from the FPGA. It sends back only
 //     MAP_STATUS, DESCRIPTOR_FRAGMENT and REPORT_FRAGMENT. So every reply this
 //     module produces means "the MCU accepted this command", never "the PC saw
@@ -97,6 +100,21 @@ typedef enum {
     KMCMD_BUTTON_SIDE1 = 1u << 3,
     KMCMD_BUTTON_SIDE2 = 1u << 4,
 } kmcmd_button_t;
+
+// Axis-lock bits: which of the real device's own motion is dropped on the way
+// to the PC, one bit per direction. `lock_mx` is both X bits, `lock_mx+` only
+// the positive one (a positive HID X is rightward, Y downward, wheel away from
+// the user). Equal by construction to the wire's PHYSICAL_MASK flags
+// (usb_console.c static-asserts it); kmcmd itself never sees the wire header.
+// The wire has a pan pair too, which no documented command reaches.
+typedef enum {
+    KMCMD_LOCK_X_POSITIVE = 1u << 0,
+    KMCMD_LOCK_X_NEGATIVE = 1u << 1,
+    KMCMD_LOCK_Y_POSITIVE = 1u << 2,
+    KMCMD_LOCK_Y_NEGATIVE = 1u << 3,
+    KMCMD_LOCK_WHEEL_POSITIVE = 1u << 4,
+    KMCMD_LOCK_WHEEL_NEGATIVE = 1u << 5,
+} kmcmd_axis_lock_t;
 
 // What the attached device is, as the sink knows it. Mirrors inj_session.h's
 // inj_device_class_t value for value (usb_console.c static-asserts it) without
@@ -166,9 +184,10 @@ typedef struct {
     // plain state change and non-zero for a click's press half.
     bool (*buttons)(void *ctx, uint32_t mask, uint32_t hold_reports);
 
-    // Set the PHYSICAL_MASK button mask -- which of the real device's buttons
-    // are suppressed on the way to the PC.
-    bool (*physical_mask)(void *ctx, uint32_t mask);
+    // Set PHYSICAL_MASK -- which of the real device's buttons (`mask`) and
+    // which of its own motion (`axis_locks`, kmcmd_axis_lock_t bits) are
+    // suppressed on the way to the PC. Both are the whole set every time.
+    bool (*physical_mask)(void *ctx, uint32_t mask, uint8_t axis_locks);
 
     // Replace the held pad vector (ABSOLUTE): bit k of `mask` holds channel k at
     // normalized[k], a clear bit releases it. Values are -32768..32767 for the
@@ -220,10 +239,15 @@ void kmcmd_set_reports_per_ms(uint32_t reports_per_ms);
 // overrun when short, and `reply_size` of 0 writes nothing.
 kmcmd_verdict_t kmcmd_line(const char *line, char *reply, uint32_t reply_size);
 
-// Transport up/down, from the same edge that drives inj_session_set_link(). A
-// falling edge discards any pending budget: the FPGA tears down its session and
-// RX window with the link, so queued counts are void and replaying them into a
-// fresh session would be a stale move.
+// The sink can / can no longer honour commands. usb_console.c drives this from
+// the edges of link_inject_ready() -- transport up AND the session INJECTING --
+// not from the transport alone, so a falling edge is also what a device
+// re-enumeration (a replugged mouse) and a rejected map look like. A falling
+// edge discards any pending budget and zeroes every mirror kept here (injected
+// buttons, button and axis locks, the held pad vector): in each of those cases
+// the FPGA has torn down the state they describe, so queued counts are void,
+// replaying them into a fresh session would be a stale move, and a mirror that
+// still said "locked" would ack the next identical setter without a frame.
 void kmcmd_set_link(bool up);
 
 // Drain one step of pending motion or one half of a pending click. Call from

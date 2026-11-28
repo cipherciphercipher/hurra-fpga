@@ -2647,9 +2647,9 @@ def test_pad_state_is_one_bounded_synchronous_memory_beside_the_state_record() -
     # bank select, a failing cone family) ...
     assert converted.count(f"memory width {STATE_LAYOUT.size} size 16") == 1
     # ... and the held values are a second memory of their own width, not a
-    # register per slot.
+    # register per slot. 7 held-mask bits, 7 x 16 held values, 8 axis-lock bits.
     assert f"memory width {PAD_STATE_LAYOUT.size} size 16 \\pad_state" in converted
-    assert PAD_STATE_LAYOUT.size == 119
+    assert PAD_STATE_LAYOUT.size == 127
     assert "held_mask_0" not in converted
     assert "held_value0_0" not in converted
 

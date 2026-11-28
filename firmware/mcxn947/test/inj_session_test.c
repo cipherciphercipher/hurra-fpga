@@ -492,15 +492,14 @@ static void test_requested_buttons_emit_button_state(void)
     assert(!inj_session_pending_request(&s));
 }
 
-// PHYSICAL_MASK suppresses the REAL device's buttons. It is buttons-only --
-// there is no motion mask in the contract -- so this is the whole of what an
-// axis lock would have needed and the reason axis locks are refused upstream.
+// PHYSICAL_MASK suppresses the REAL device's buttons, and with no axis lock
+// asked for its flags byte stays zero.
 static void test_requested_physical_mask_emits_physical_mask(void)
 {
     inj_session_t s;
     reach_injecting(&s);
 
-    assert(inj_session_request_physical_mask(&s, 0x3u));
+    assert(inj_session_request_physical_mask(&s, 0x3u, 0u));
 
     uint8_t type = 0u;
     uint8_t payload[INJ_FRAME_PAYLOAD_SIZE];
@@ -510,7 +509,90 @@ static void test_requested_physical_mask_emits_physical_mask(void)
     inj_physical_mask_payload_t mask;
     memcpy(&mask, payload, sizeof(mask));
     assert(mask.button_mask == 0x3u);
+    assert(mask.flags == 0u);
     assert(mask.map_generation == s.active_map_generation);
+}
+
+// The axis locks ride the same frame, in its flags byte at the offset the
+// gateware decodes (payload byte 11), beside the button mask.
+static void test_axis_locks_ride_the_physical_mask_flags(void)
+{
+    inj_session_t s;
+    reach_injecting(&s);  // boot mouse: X, Y, three buttons
+
+    const uint8_t lock_x =
+        (uint8_t)(INJ_PHYSICAL_MASK_FLAG_X_POSITIVE | INJ_PHYSICAL_MASK_FLAG_X_NEGATIVE);
+    assert(inj_session_request_physical_mask(&s, 0x1u, lock_x));
+
+    uint8_t type = 0u;
+    uint8_t payload[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, payload);
+    assert(type == INJ_TYPE_PHYSICAL_MASK);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == lock_x);
+    assert(INJ_PHYSICAL_MASK_FLAGS_OFFSET == 11u);
+    inj_physical_mask_payload_t mask;
+    memcpy(&mask, payload, sizeof(mask));
+    assert(mask.flags == lock_x && mask.button_mask == 0x1u);
+    assert(mask.interface_number == 0u && mask.endpoint_number == 1u && mask.report_id == 0u);
+    assert(mask.command_sequence == 1u && s.requests_sent == 1u);
+    assert(s.axis_drops == 0u && s.button_drops == 0u);
+
+    // The set is whole every time: the next frame replaces it, and zero
+    // releases it.
+    assert(inj_session_request_physical_mask(&s, 0x1u, INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE));
+    (void)next_frame(&s, &type, payload);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE);
+    assert(inj_session_request_physical_mask(&s, 0x1u, 0u));
+    (void)next_frame(&s, &type, payload);
+    assert(type == INJ_TYPE_PHYSICAL_MASK && payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == 0u);
+}
+
+// A lock on an axis the mouse does not have cannot do anything. It is cut from
+// the frame and counted, as a wheel step on a wheel-less mouse is, while the
+// locks the layout can honour still go out.
+static void test_locks_on_axes_the_mouse_lacks_are_dropped(void)
+{
+    inj_session_t s;
+    reach_injecting(&s);  // boot mouse: no wheel, no pan
+
+    const uint8_t wanted = (uint8_t)(INJ_PHYSICAL_MASK_FLAG_Y_POSITIVE |
+                                     INJ_PHYSICAL_MASK_FLAG_WHEEL_POSITIVE |
+                                     INJ_PHYSICAL_MASK_FLAG_PAN_NEGATIVE);
+    assert(inj_session_request_physical_mask(&s, 0u, wanted));
+    uint8_t type = 0u;
+    uint8_t payload[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, payload);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == INJ_PHYSICAL_MASK_FLAG_Y_POSITIVE);
+    assert(s.axis_drops == 1u);
+
+    // The gaming mouse has all four axes: nothing is cut.
+    inj_session_t g;
+    reach_injecting_id_mouse(&g);
+    assert(inj_session_request_physical_mask(&g, 0u, 0xFFu));
+    (void)next_frame(&g, &type, payload);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == 0xFFu);
+    assert(g.axis_drops == 0u);
+}
+
+// A new map starts the FPGA's per-layout state from zero, so the session must
+// forget what locks it sent: after a link bounce a bare button mask on a
+// buttonless mouse is once again a frame with nothing to say.
+static void test_sent_locks_are_forgotten_with_the_map(void)
+{
+    inj_session_t s;
+    reach_injecting(&s);
+    assert(inj_session_request_physical_mask(&s, 0u, INJ_PHYSICAL_MASK_FLAG_X_POSITIVE));
+    uint8_t type = 0u;
+    uint8_t payload[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, payload);
+    assert(s.axis_locks_sent == INJ_PHYSICAL_MASK_FLAG_X_POSITIVE);
+
+    inj_session_set_link(&s, false);
+    inj_session_set_link(&s, true);
+    inj_report_fragment_payload_t frag = boot_fragment();
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN);
+    assert(s.axis_locks_sent == 0u);
 }
 
 // There is ONE request slot, shared by all three kinds, because the FPGA's
@@ -524,7 +606,7 @@ static void test_one_request_slot_is_shared_across_kinds(void)
 
     assert(inj_session_request_relative(&s, 8, 0, 0, 0));
     assert(!inj_session_request_buttons(&s, 0x1u, 0u));
-    assert(!inj_session_request_physical_mask(&s, 0x1u));
+    assert(!inj_session_request_physical_mask(&s, 0x1u, 0u));
 
     uint8_t type = 0u;
     uint8_t payload[INJ_FRAME_PAYLOAD_SIZE];
@@ -974,9 +1056,36 @@ static void test_button_requests_on_a_buttonless_mouse_are_dropped(void)
 
     assert(inj_session_request_buttons(&s, 0x1u, 0u));
     assert_idle(&s);
-    assert(inj_session_request_physical_mask(&s, 0x1u));
+    assert(inj_session_request_physical_mask(&s, 0x1u, 0u));
     assert_idle(&s);
     assert(s.button_drops == 2u);
+
+    // An axis lock is another matter: the mouse has X and Y whatever it lacks
+    // in buttons, so a mask that sets one goes out ...
+    const uint8_t lock_y =
+        (uint8_t)(INJ_PHYSICAL_MASK_FLAG_Y_POSITIVE | INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE);
+    assert(inj_session_request_physical_mask(&s, 0u, lock_y));
+    uint8_t type = 0u;
+    uint8_t payload[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, payload);
+    assert(type == INJ_TYPE_PHYSICAL_MASK);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == lock_y);
+
+    // ... and so does the one that releases it, which carries nothing but
+    // zeroes: dropping that would leave the axis locked for good.
+    assert(inj_session_request_physical_mask(&s, 0u, 0u));
+    (void)next_frame(&s, &type, payload);
+    assert(type == INJ_TYPE_PHYSICAL_MASK);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == 0u);
+    assert(s.button_drops == 2u);
+
+    // With nothing held any more, a bare button mask is once again dropped,
+    // and a BUTTON_STATE never stopped being.
+    assert(inj_session_request_physical_mask(&s, 0x1u, 0u));
+    assert_idle(&s);
+    assert(inj_session_request_buttons(&s, 0x1u, 0u));
+    assert_idle(&s);
+    assert(s.button_drops == 4u);
 }
 
 // --- pad layouts ---------------------------------------------------------------
@@ -1088,6 +1197,22 @@ static void test_relative_requests_are_refused_on_a_pad(void)
     assert(s.requests_refused == 1u);
     assert(!inj_session_pending_request(&s));
     tick(&s, INJ_SESSION_DEFAULT_PACE * 3u);
+}
+
+// A pad has no relative axes, so there is nothing for an axis lock to act on:
+// the bits are cut from the frame and counted, and its button mask still goes.
+static void test_axis_locks_are_cut_from_a_pad_mask(void)
+{
+    inj_session_t s;
+    reach_injecting_pad(&s);
+    assert(inj_session_request_physical_mask(&s, 0x1u, 0xFFu));
+    uint8_t type = 0u;
+    uint8_t payload[INJ_FRAME_PAYLOAD_SIZE];
+    (void)next_frame(&s, &type, payload);
+    assert(type == INJ_TYPE_PHYSICAL_MASK);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == 0u);
+    assert(payload[INJ_PHYSICAL_MASK_BUTTON_MASK_OFFSET] == 0x1u);
+    assert(s.axis_drops == 1u);
 }
 
 // request_absolute emits one ABSOLUTE citing the active generation, with the
@@ -1251,6 +1376,9 @@ int main(void)
     test_default_drift_is_zero();
     test_requested_buttons_emit_button_state();
     test_requested_physical_mask_emits_physical_mask();
+    test_axis_locks_ride_the_physical_mask_flags();
+    test_locks_on_axes_the_mouse_lacks_are_dropped();
+    test_sent_locks_are_forgotten_with_the_map();
     test_one_request_slot_is_shared_across_kinds();
     test_zero_button_mask_is_still_emitted();
     test_keyboard_only_device_becomes_no_mouse();
@@ -1272,6 +1400,7 @@ int main(void)
     test_pad_map_is_native_only_and_a_mouse_map_is_not();
     test_drift_is_silent_on_a_pad();
     test_relative_requests_are_refused_on_a_pad();
+    test_axis_locks_are_cut_from_a_pad_mask();
     test_requested_absolute_emits_absolute();
     test_absolute_drops_unmapped_channels_and_refuses_on_a_mouse();
     test_release_timer_emits_mask_zero_when_it_expires();

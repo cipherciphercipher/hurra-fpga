@@ -20,6 +20,14 @@ from .injection_wire import (
     INJ_MAP_ENTRY_FLAG_WHEEL,
     INJ_MAP_ENTRY_FLAG_X,
     INJ_MAP_ENTRY_FLAG_Y,
+    INJ_PHYSICAL_MASK_FLAG_PAN_NEGATIVE,
+    INJ_PHYSICAL_MASK_FLAG_PAN_POSITIVE,
+    INJ_PHYSICAL_MASK_FLAG_WHEEL_NEGATIVE,
+    INJ_PHYSICAL_MASK_FLAG_WHEEL_POSITIVE,
+    INJ_PHYSICAL_MASK_FLAG_X_NEGATIVE,
+    INJ_PHYSICAL_MASK_FLAG_X_POSITIVE,
+    INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE,
+    INJ_PHYSICAL_MASK_FLAG_Y_POSITIVE,
     INJ_RELATIVE_FLAG_PAN,
     INJ_RELATIVE_FLAG_WHEEL,
     INJ_RELATIVE_FLAG_X,
@@ -55,14 +63,30 @@ STATE_LAYOUT = StructLayout(
 #: Channels an ABSOLUTE command can hold, indexed by MAP_ENTRY_CHANNEL (LX .. HAT).
 ABSOLUTE_CHANNELS = INJ_MAP_ENTRY_CHANNEL_HAT + 1
 
-# Held absolute values, one record per layout slot, in a memory of their own
-# beside STATE_LAYOUT rather than widening it: that record's write enable is
-# commit_allowed <- snapshot_matches <- store.active_bank, a failing cone family
-# on 2 of 12 seeds, and 119 more bits of fan-out there is the wrong place.
+#: PHYSICAL_MASK.flags as the engine indexes it: one (positive, negative) pair
+#: of lock bits per relative axis, in the engine's own axis order.
+AXIS_LOCK_PAIRS = (
+    (INJ_PHYSICAL_MASK_FLAG_X_POSITIVE, INJ_PHYSICAL_MASK_FLAG_X_NEGATIVE),
+    (INJ_PHYSICAL_MASK_FLAG_Y_POSITIVE, INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE),
+    (INJ_PHYSICAL_MASK_FLAG_WHEEL_POSITIVE, INJ_PHYSICAL_MASK_FLAG_WHEEL_NEGATIVE),
+    (INJ_PHYSICAL_MASK_FLAG_PAN_POSITIVE, INJ_PHYSICAL_MASK_FLAG_PAN_NEGATIVE),
+)
+AXIS_LOCK_BITS = 2 * len(AXIS_LOCK_PAIRS)
+if any(pair != (1 << (2 * axis), 2 << (2 * axis)) for axis, pair in enumerate(AXIS_LOCK_PAIRS)):
+    # The engine selects a pair with word_select(axis, 2); the contract must agree.
+    raise ValueError("PHYSICAL_MASK axis flags are not (positive, negative) pairs in axis order")
+
+# Held absolute values and axis locks, one record per layout slot, in a memory
+# of their own beside STATE_LAYOUT rather than widening it: that record's write
+# enable is commit_allowed <- snapshot_matches <- store.active_bank, a failing
+# cone family on 2 of 12 seeds, and 127 more bits of fan-out there is the wrong
+# place.
 PAD_STATE_LAYOUT = StructLayout(
     {
         "held_mask": unsigned(ABSOLUTE_CHANNELS),
         "held_values": ArrayLayout(signed(16), ABSOLUTE_CHANNELS),
+        # PHYSICAL_MASK.flags: which of the device's own motion is dropped.
+        "axis_locks": unsigned(AXIS_LOCK_BITS),
     }
 )
 
@@ -143,13 +167,18 @@ class ReportInjectionEngine(Elaboratable):
         self.button_hold_reports = Signal(16)
         self.button_command_sequence = Signal(16)
 
-        # Decoded physical-button suppression command.
+        # Decoded physical-input suppression command. ``mask_buttons`` drops
+        # the device's own buttons. ``mask_axis_locks`` (PHYSICAL_MASK.flags)
+        # drops its own motion, per relative axis and direction: a locked
+        # direction reads as zero and only injected motion reaches the PC.
+        # Like the button mask it is the FULL set, replaced by every command.
         self.mask_valid = Signal()
         self.mask_ready = Signal()
         self.mask_interface = Signal(8)
         self.mask_endpoint = Signal(8)
         self.mask_report_id = Signal(8)
         self.mask_buttons = Signal(64)
+        self.mask_axis_locks = Signal(AXIS_LOCK_BITS)
         self.mask_command_sequence = Signal(16)
 
         # Decoded absolute "set" command (pads: sticks, triggers, hat). While a
@@ -185,6 +214,7 @@ class ReportInjectionEngine(Elaboratable):
         self.pending_pan = Signal(signed(32))
         self.injected_buttons = Signal(64)
         self.physical_mask = Signal(64)
+        self.physical_axis_locks = Signal(AXIS_LOCK_BITS)
         #: Held channels of the most recently committed transaction's layout.
         self.held_mask = Signal(ABSOLUTE_CHANNELS)
         #: One cycle per committed ABSOLUTE transaction (debug counter source).
@@ -477,6 +507,8 @@ class ReportInjectionEngine(Elaboratable):
         captured_raw_held_values = [
             Signal(signed(16), name=f"captured_raw_held_value{k}") for k in range(ABSOLUTE_CHANNELS)
         ]
+        working_axis_locks = Signal(AXIS_LOCK_BITS)
+        captured_raw_axis_locks = Signal(AXIS_LOCK_BITS)
         transaction_relative = Signal()
         transaction_button = Signal()
         transaction_mask = Signal()
@@ -543,6 +575,12 @@ class ReportInjectionEngine(Elaboratable):
         captured_held_mask = Mux(
             captured_state_matches & captured_absolute_live,
             captured_raw_held_mask,
+            0,
+        )
+        # Live with the button mask: CLEAR's PHYSICAL_MASKS flag drops both.
+        captured_axis_locks = Mux(
+            captured_state_matches & captured_masks_live,
+            captured_raw_axis_locks,
             0,
         )
         captured_sequence = Mux(captured_state_matches, captured_raw_sequence, 0)
@@ -653,6 +691,12 @@ class ReportInjectionEngine(Elaboratable):
                 )
             ),
         ]
+        # As candidate_mask: the command's set, else nothing after a clear,
+        # else the record's.
+        candidate_axis_locks = Signal(AXIS_LOCK_BITS)
+        m.d.comb += candidate_axis_locks.eq(
+            Mux(mask_targets_q, self.mask_axis_locks, Mux(clear_masks, 0, captured_axis_locks))
+        )
         # The command replaces the whole held set; a clear releases it; else the
         # record's set carries. Mirrors candidate_buttons, command over clear.
         candidate_held_mask = Signal(ABSOLUTE_CHANNELS)
@@ -720,6 +764,7 @@ class ReportInjectionEngine(Elaboratable):
             pad_memory_write.addr.eq(selected_state),
             pad_memory_write.en.eq(pad_write_pending),
             pad_memory_write.data.held_mask.eq(working_held_mask),
+            pad_memory_write.data.axis_locks.eq(working_axis_locks),
         ]
         for channel in range(ABSOLUTE_CHANNELS):
             m.d.comb += pad_memory_write.data.held_values[channel].eq(working_held_values[channel])
@@ -772,6 +817,16 @@ class ReportInjectionEngine(Elaboratable):
 
         absolute_bit = entry_bit_offset_q + bit_index
         template_bit = buffer_native_byte.bit_select(absolute_bit[:3], 1)
+
+        # Axis locks. The entry's (positive, negative) pair is registered as
+        # the entry is dispatched, and decided on the last extracted bit --
+        # the field's sign bit when it is signed. A locked direction clears
+        # the extracted value, so everything after it (the adder, the clamp,
+        # the residual) sees a device that did not move and is left exactly
+        # as it was, with nothing added to its paths.
+        entry_axis_lock_q = Signal(2)
+        physical_negative = entry_signed_q & template_bit
+        physical_locked = Mux(physical_negative, entry_axis_lock_q[1], entry_axis_lock_q[0])
 
         entry_sign_index = (entry_bit_width_q - 1).as_unsigned()
         entry_sign_bit = raw_field.bit_select(entry_sign_index, 1)
@@ -986,6 +1041,7 @@ class ReportInjectionEngine(Elaboratable):
                         working_pan.eq(0),
                         working_buttons.eq(0),
                         working_mask.eq(0),
+                        working_axis_locks.eq(0),
                         working_held_mask.eq(0),
                         *[value.eq(0) for value in working_held_values],
                         transaction_sequence.eq(0),
@@ -1272,6 +1328,7 @@ class ReportInjectionEngine(Elaboratable):
                         captured_raw_click_release_target.eq(state_record.click_release_target),
                         captured_raw_click_restore.eq(state_record.click_restore),
                         captured_raw_held_mask.eq(pad_record.held_mask),
+                        captured_raw_axis_locks.eq(pad_record.axis_locks),
                         *[
                             captured_raw_held_values[k].eq(pad_record.held_values[k])
                             for k in range(ABSOLUTE_CHANNELS)
@@ -1313,6 +1370,7 @@ class ReportInjectionEngine(Elaboratable):
                     working_pan.eq(Mux(relative_overflow, captured_pan, candidate_pan)),
                     working_buttons.eq(candidate_buttons),
                     working_mask.eq(candidate_mask),
+                    working_axis_locks.eq(candidate_axis_locks),
                     working_held_mask.eq(candidate_held_mask),
                     *[
                         working_held_values[k].eq(candidate_held_values[k])
@@ -1436,7 +1494,11 @@ class ReportInjectionEngine(Elaboratable):
                         m.d.usb += bit_index.eq(0)
                         m.next = "MERGE_BUTTON_READ"
                     with m.Elif(entry_matches_q & (entry_class_q == 2)):
-                        m.d.usb += [bit_index.eq(0), raw_field.eq(0)]
+                        m.d.usb += [
+                            bit_index.eq(0),
+                            raw_field.eq(0),
+                            entry_axis_lock_q.eq(working_axis_locks.word_select(entry_axis_q, 2)),
+                        ]
                         m.next = "EXTRACT_FIELD_READ"
                     with m.Elif(entry_matches_q & (entry_class_q == 3) & entry_channel_held):
                         # Held: write the value straight in, skipping EXTRACT /
@@ -1468,6 +1530,10 @@ class ReportInjectionEngine(Elaboratable):
                 with m.Else():
                     m.d.usb += raw_field.bit_select(bit_index, 1).eq(template_bit)
                     with m.If(bit_index == entry_bit_width_q - 1):
+                        # template_bit is the field's top bit here. Clearing
+                        # the whole value overrides the bit written above.
+                        with m.If(physical_locked):
+                            m.d.usb += raw_field.eq(0)
                         m.next = "CALCULATE_FIELD"
                     with m.Else():
                         m.d.usb += bit_index.eq(bit_index + 1)
@@ -1714,6 +1780,7 @@ class ReportInjectionEngine(Elaboratable):
                                 self.pending_pan.eq(working_pan),
                                 self.injected_buttons.eq(working_buttons),
                                 self.physical_mask.eq(working_mask),
+                                self.physical_axis_locks.eq(working_axis_locks),
                                 self.held_mask.eq(working_held_mask),
                                 # The pad record lands next cycle (see pad_write_pending).
                                 pad_write_pending.eq(1),

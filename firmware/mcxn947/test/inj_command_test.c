@@ -170,6 +170,9 @@ static void test_button_and_mask_frames_round_trip(void)
     mask.command_sequence = 12u;
     mask.interface_number = 1u;
     mask.endpoint_number = 2u;
+    // Lock the real device's rightward and upward motion; every flag bit is an
+    // axis lock, so none is rejected and all eight must survive the trip.
+    mask.flags = INJ_PHYSICAL_MASK_FLAG_X_POSITIVE | INJ_PHYSICAL_MASK_FLAG_Y_NEGATIVE;
     mask.button_mask = 0x0000000000000001u;  // suppress the real left button
 
     assert(inj_build_physical_mask(slot, 5u, &mask) == SPI_FRAME_OK);
@@ -177,6 +180,15 @@ static void test_button_and_mask_frames_round_trip(void)
     assert(type == INJ_TYPE_PHYSICAL_MASK);
     assert(memcmp(payload, &mask, sizeof(mask)) == 0);
     assert(payload[INJ_PHYSICAL_MASK_BUTTON_MASK_OFFSET] == 0x01u);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == 0x09u);
+    // Neither set may leak into the other's bytes.
+    assert(payload[INJ_PHYSICAL_MASK_BUTTON_MASK_OFFSET + 1u] == 0x00u);
+
+    mask.flags = 0xFFu;
+    assert(inj_build_physical_mask(slot, 6u, &mask) == SPI_FRAME_OK);
+    assert(spi_frame_unpack(slot, &type, NULL, &payload, &length) == SPI_FRAME_OK);
+    assert(payload[INJ_PHYSICAL_MASK_FLAGS_OFFSET] == 0xFFu);
+    assert(INJ_PHYSICAL_MASK_FLAG_X_POSITIVE == 1u && INJ_PHYSICAL_MASK_FLAG_PAN_NEGATIVE == 128u);
 }
 
 // ABSOLUTE (0x89) is adjacent to TELEMETRY_CONFIG (0x88) and opens with the

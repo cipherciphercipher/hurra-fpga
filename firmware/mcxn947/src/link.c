@@ -1612,10 +1612,10 @@ bool link_inject_request_buttons(uint64_t mask, uint16_t hold_reports)
     return queued;
 }
 
-bool link_inject_request_physical_mask(uint64_t button_mask)
+bool link_inject_request_physical_mask(uint64_t button_mask, uint8_t axis_locks)
 {
     const uint32_t was_enabled = link_retire_irq_mask();
-    const bool queued = inj_session_request_physical_mask(&s_inj, button_mask);
+    const bool queued = inj_session_request_physical_mask(&s_inj, button_mask, axis_locks);
     link_retire_irq_restore(was_enabled);
     return queued;
 }

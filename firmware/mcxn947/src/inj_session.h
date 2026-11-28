@@ -180,7 +180,13 @@ typedef struct {
     uint16_t req_hold_reports;
     int16_t req_abs_values[INJ_SESSION_PAD_CHANNELS];  // in the fields' logical units
     uint8_t req_abs_mask;
+    uint8_t req_axis_locks;  // INJ_PHYSICAL_MASK_FLAG_* bits riding the mask request
     uint8_t req_pending;  // INJ_SESSION_REQ_*
+
+    // The axis-lock bits the FPGA last received on this map. A mask frame with
+    // no locks in it still has to go out while these are non-zero: it is how
+    // they are released.
+    uint8_t axis_locks_sent;
 
     // pad.hold: slots until fill_tx emits an ABSOLUTE with mask 0 by itself.
     // 0 = disarmed. Written by the foreground (masked), counted down in the
@@ -199,10 +205,11 @@ typedef struct {
     // would be a map that commits and never applies.
     uint32_t length_overrides;
     uint32_t length_conflicts;
-    // Requested wheel/pan components dropped because the mouse has no such axis.
+    // Requested wheel/pan components, or axis locks, dropped because the layout
+    // has no such axis.
     uint32_t axis_drops;
     // BUTTON_STATE / PHYSICAL_MASK requests dropped because the layout maps no
-    // buttons.
+    // buttons (and, for a mask, there was no axis lock to set or release).
     uint32_t button_drops;
     // MAP_COMMITs abandoned for want of a MAP_STATUS.
     uint32_t commit_timeouts;
@@ -280,10 +287,16 @@ bool inj_session_request_relative(inj_session_t *s, int16_t x, int16_t y,
 // released. Unlike the RELATIVE path, this is never dropped as a no-op.
 bool inj_session_request_buttons(inj_session_t *s, uint64_t mask, uint16_t hold_reports);
 
-// Queue which of the REAL device's buttons are suppressed on the way to the PC
-// (PHYSICAL_MASK). Buttons only -- the contract has no motion mask, which is
-// why axis locks cannot be expressed on this link at all.
-bool inj_session_request_physical_mask(inj_session_t *s, uint64_t button_mask);
+// Queue what of the REAL device is suppressed on the way to the PC
+// (PHYSICAL_MASK): `button_mask` hides its buttons, and `axis_locks`
+// (INJ_PHYSICAL_MASK_FLAG_* bits) drops its own motion per axis and direction
+// while injected motion still passes. Both are the whole set, not an edit, and
+// zero is a real command: it is how a lock is released. Locks on an axis the
+// layout does not have are dropped at emission and counted in axis_drops; a
+// mask with no buttons to act on and no lock to set or release is dropped and
+// counted in button_drops.
+bool inj_session_request_physical_mask(inj_session_t *s, uint64_t button_mask,
+                                       uint8_t axis_locks);
 
 // Queue the held pad vector (ABSOLUTE). `mask` bit k holds channel k at
 // values[k], already scaled to that field's logical range by the caller (the

@@ -429,6 +429,8 @@ class ReportInjectionDataPlane(Elaboratable):
             engine.mask_endpoint.eq(rx_staged_payload[72:80]),
             engine.mask_report_id.eq(rx_staged_payload[80:88]),
             engine.mask_buttons.eq(rx_staged_payload[96:160]),
+            # PHYSICAL_MASK.flags: the eight axis-lock bits, all of them defined.
+            engine.mask_axis_locks.eq(rx_staged_payload[88:96]),
             engine.mask_command_sequence.eq(rx_staged_payload[32:48]),
             engine.clear_valid.eq(
                 rx_staged_valid
@@ -955,13 +957,13 @@ class CynthionMouseHostTop(Elaboratable):
             host.report_ready.eq(injection_plane.report_ready),
             injection_plane.output_ready.eq(device.report_ready),
             injection_plane.sof_tick.eq(host.scheduler.frame_tick),
-            injection_plane.session_active.eq(plane_session_active),
-            injection_plane.link_ready.eq(plane_link_ready),
             # Real time, not relayed reports: the slot counter free-runs at one
             # tick per 125 us whatever the device or the link is doing, so a
             # timed click lasts what was asked on a still mouse and on a 1 kHz
             # one alike.
             injection_plane.hold_clock.eq(spi_link.slot_counter),
+            injection_plane.session_active.eq(plane_session_active),
+            injection_plane.link_ready.eq(plane_link_ready),
             injection_plane.boot_protocol.eq(plane_boot_protocol),
             spi_link.mcu_ready.eq(mcu_ready),
             spi_link.sof_tick.eq(host.scheduler.frame_tick),
@@ -1266,8 +1268,6 @@ def main() -> None:
     # producing no bitstream -- the design does not close timing below yosys
     # 0.60. The test suite calls the same function without it, because it is
     # pure Python and runs where no toolchain exists.
-    apply_build_environment(enforce_yosys=True)
-
     #
     # First, though: where a native tool is missing and its pip-installed
     # YoWASP build is there, point the build at that, so the version guard
@@ -1276,6 +1276,8 @@ def main() -> None:
     if selected:
         tools = ", ".join(selected.values())
         print(f"hurra-cynthion: using pip-installed {tools} (no native build)", file=sys.stderr)
+    apply_build_environment(enforce_yosys=True)
+
     from luna import top_level_cli
 
     top_level_cli(CynthionMouseHostTop)
