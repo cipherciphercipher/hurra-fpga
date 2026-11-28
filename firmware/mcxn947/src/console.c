@@ -20,6 +20,23 @@ static bool s_flood;
 static uint32_t s_flood_bytes;
 static uint32_t s_dropped;
 
+// MAKCU hosts open the port with a binary frame before any text: DE AD, a
+// little-endian length, then that many bytes (in practice 05 00 A5 and a
+// 32-bit baud rate, which a USB CDC port has no use for). Its bytes are
+// mostly unprintable and would be dropped anyway, but not all of them -- the
+// 4 Mbaud frame contains 0x3D, '=', which then led the first command and made
+// it unknown. The whole frame is swallowed instead.
+#define CONSOLE_FRAME_MAX 16u
+typedef enum {
+    FRAME_NONE = 0,
+    FRAME_MAGIC,       // DE seen
+    FRAME_LENGTH_LOW,  // DE AD seen
+    FRAME_LENGTH_HIGH,
+} frame_state_t;
+static frame_state_t s_frame;
+static uint32_t s_frame_length;
+static uint32_t s_frame_skip;
+
 // --- Output ----------------------------------------------------------------
 
 static uint32_t console_strlen(const char *s)
@@ -469,6 +486,40 @@ void console_feed(const uint8_t *data, uint32_t length)
             continue;
         }
 
+        // The binary frame a MAKCU host opens with; see s_frame.
+        if (s_frame_skip != 0u) {
+            s_frame_skip--;
+            continue;
+        }
+        if (s_frame != FRAME_NONE) {
+            const uint8_t byte = data[i];
+            if (s_frame == FRAME_MAGIC) {
+                s_frame = (byte == 0xADu) ? FRAME_LENGTH_LOW : FRAME_NONE;
+                if (s_frame != FRAME_NONE) {
+                    continue;
+                }
+                // Not a frame after all: this byte is ordinary input.
+            } else if (s_frame == FRAME_LENGTH_LOW) {
+                s_frame_length = byte;
+                s_frame = FRAME_LENGTH_HIGH;
+                continue;
+            } else {
+                s_frame_length |= (uint32_t)byte << 8;
+                s_frame = FRAME_NONE;
+                // A length no real frame has is line noise that happened to
+                // start like one; swallowing that many bytes of what follows
+                // would eat commands.
+                if (s_frame_length <= CONSOLE_FRAME_MAX) {
+                    s_frame_skip = s_frame_length;
+                }
+                continue;
+            }
+        }
+        if (data[i] == 0xDEu) {
+            s_frame = FRAME_MAGIC;
+            continue;
+        }
+
         if (c == '\r' || c == '\n') {
             if (!console_host_mode()) {
                 console_put("\r\n");
@@ -579,4 +630,7 @@ void console_init(const console_ops_t *ops)
     s_flood = false;
     s_flood_bytes = 0u;
     s_dropped = 0u;
+    s_frame = FRAME_NONE;
+    s_frame_length = 0u;
+    s_frame_skip = 0u;
 }

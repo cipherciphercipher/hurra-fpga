@@ -748,6 +748,42 @@ static void test_leaving_km_mode_restores_the_terminal(void)
     assert(output_is("x\b \b"));
 }
 
+// The MAKCU Python client opens the port with nine binary bytes -- "switch to
+// 4 Mbaud" -- and then `km.buttons(1)` ended by a bare CR. One of the nine is
+// '=', which used to lead the command and make it unknown.
+static void test_the_makcu_clients_opening_bytes_are_swallowed(void)
+{
+    enter_mode("kmmode makcu\r");
+    static const uint8_t baud_frame[] = {0xDE, 0xAD, 0x05, 0x00, 0xA5, 0x00, 0x09, 0x3D, 0x00};
+    console_feed(baud_frame, sizeof(baud_frame));
+    assert(output_is(""));
+    feed("km.buttons(1)\r");
+    assert(output_is("km.buttons(!nostream)\r\n>>> "));
+
+    // Split across reads, as USB may deliver it.
+    clear_capture();
+    console_feed(baud_frame, 3u);
+    console_feed(&baud_frame[3], sizeof(baud_frame) - 3u);
+    feed("km.version()\r\n");
+    assert(output_is("km.version(hurra-mcxn947 kmcmd 1)\r\n>>> "));
+}
+
+// Bytes that only start like that frame must not swallow what follows them.
+static void test_a_frame_with_an_impossible_length_swallows_nothing(void)
+{
+    enter_mode("kmmode makcu\r");
+    static const uint8_t noise[] = {0xDE, 0xAD, 0xFF, 0xFF};
+    console_feed(noise, sizeof(noise));
+    feed("km.version()\r");
+    assert(output_is("km.version(hurra-mcxn947 kmcmd 1)\r\n>>> "));
+
+    clear_capture();
+    static const uint8_t half[] = {0xDE, 'k'};  // DE and no AD: 'k' is ordinary input
+    console_feed(half, sizeof(half));
+    feed("m.version()\r");
+    assert(output_is("km.version(hurra-mcxn947 kmcmd 1)\r\n>>> "));
+}
+
 // A program that opens the port is not sent a banner to mistake for an answer.
 // A MAKCU host gets its prompt, behind a line ending: a host that reopens the
 // port may still hold the prompt from before, and `>>> >>> ` in front of the
@@ -793,6 +829,8 @@ int main(void)
     test_makcu_mode_sends_only_the_reply_and_makcus_prompt();
     test_kmbox_mode_is_silent_but_for_refusals();
     test_leaving_km_mode_restores_the_terminal();
+    test_the_makcu_clients_opening_bytes_are_swallowed();
+    test_a_frame_with_an_impossible_length_swallows_nothing();
     test_greeting_depends_on_who_is_listening();
     test_no_provider_is_survivable();
 
