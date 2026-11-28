@@ -8,6 +8,7 @@ a mouse that is lying still, on a 1 kHz mouse and on an 8 kHz mouse alike.
 
 import warnings
 
+import pytest
 from amaranth.hdl._ir import Fragment
 from amaranth.sim import Simulator
 from cynthion.gateware.platform import CynthionPlatformRev1D4
@@ -119,22 +120,30 @@ class RelayLog:
 
 
 async def run_frames(
-    ctx, plane, count: int, *, slots_per_frame: int = 1, native: bytes | None = None
+    ctx,
+    plane,
+    count: int,
+    *,
+    slots_per_frame: int = 1,
+    native: bytes | None = None,
+    native_every: int = 1,
+    frame_cycles: int = FRAME_CYCLES,
 ) -> None:
     """Advance ``count`` USB frames of ``slots_per_frame`` link slots each.
 
     One slot per frame is a High Speed device (125 us microframes); eight is a
     Full Speed one (1 ms frames). ``native`` is the report the device sends in
-    every frame; ``None`` is a device lying still.
+    every ``native_every``-th frame, which is its bInterval; ``None`` is a
+    device lying still.
     """
-    for _ in range(count):
+    for frame in range(count):
         ctx.set(plane.hold_clock, (ctx.get(plane.hold_clock) + slots_per_frame) & 0xFFFF_FFFF)
         ctx.set(plane.sof_tick, 1)
         await ctx.tick("usb")
         ctx.set(plane.sof_tick, 0)
-        if native is not None:
+        if native is not None and frame % native_every == 0:
             await push_report(ctx, plane, native)
-        for _ in range(FRAME_CYCLES):
+        for _ in range(frame_cycles):
             await ctx.tick("usb")
 
 
@@ -230,6 +239,70 @@ def test_a_timed_click_keeps_its_length_on_a_one_kilohertz_device() -> None:
         # Down for the two 1 ms frames the hold spans, and up from the third on.
         assert sorted(set(pressed)) == [pressed_at, pressed_at + 8]
         assert ctx.get(plane.engine.injected_buttons) == 0
+
+    run_click_simulation(bench)
+
+
+#: (slots per USB frame, frames per device report): the report period is their
+#: product, in 125 us ticks. High Speed has a microframe per slot and a device
+#: reporting every 1, 2, 4 or 8 of them; a Full Speed 1 kHz device reports in
+#: every 1 ms frame.
+REPORT_RATES = {
+    "hs-8khz": (1, 1),
+    "hs-4khz": (1, 2),
+    "hs-2khz": (1, 4),
+    "hs-1khz": (1, 8),
+    "fs-1khz": (8, 1),
+}
+
+
+@pytest.mark.parametrize("moving", [False, True], ids=["still", "moving"])
+@pytest.mark.parametrize("rate", list(REPORT_RATES))
+def test_a_twenty_millisecond_hold_is_within_one_report_period(rate: str, moving: bool) -> None:
+    """``km.click(b,1,20)`` at every report rate, on a still and a moving device.
+
+    20 ms is 160 ticks. What reaches the relay is a press and, 160 ticks later
+    give or take one of the device's own report periods, a release; a moving
+    device keeps every one of its reports and its motion.
+    """
+    slots_per_frame, native_every = REPORT_RATES[rate]
+    period = slots_per_frame * native_every
+    hold = 160
+    motion = bytes([0, 3, 0xFD])
+
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        device = {
+            "slots_per_frame": slots_per_frame,
+            "native": motion if moving else None,
+            "native_every": native_every,
+            # Up to 180 frames a case: half the usual idle tail, still twice
+            # what the engine takes to walk this report.
+            "frame_cycles": FRAME_CYCLES // 2,
+        }
+        await run_frames(ctx, plane, 2 * native_every, **device)
+        ctx.reports.clear()
+
+        await send_click(ctx, plane, buttons=LEFT, hold=hold, sequence=0x21)
+        frames = (hold + 3 * period) // slots_per_frame
+        frames += -frames % native_every
+        await run_frames(ctx, plane, frames, **device)
+
+        down = [clock for clock, report in ctx.reports if report[0] & LEFT]
+        assert down, "the click never reached a report"
+        pressed_at = down[0]
+        up = [clock for clock, report in ctx.reports if clock > pressed_at and not report[0] & LEFT]
+        assert up, "the click was never released"
+        released_at = up[0]
+        assert abs((released_at - pressed_at) - hold) <= period, (pressed_at, released_at)
+        # One press, one release: down throughout the hold and up for good after it.
+        assert all(pressed_at <= clock < released_at for clock in down)
+        assert ctx.get(plane.engine.injected_buttons) == 0
+        if moving:
+            native = [report for _, report in ctx.reports if report[1:] == motion[1:]]
+            assert len(native) == frames // native_every, "the click cost the device a report"
+        else:
+            assert [report[1:] for _, report in ctx.reports] == [bytes(2)] * len(ctx.reports)
 
     run_click_simulation(bench)
 
