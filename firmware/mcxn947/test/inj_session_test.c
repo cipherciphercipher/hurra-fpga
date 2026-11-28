@@ -1311,6 +1311,54 @@ static void test_release_timer_emits_mask_zero_when_it_expires(void)
     assert(s.abs_release_slots == 0u);
 }
 
+// pad.hold is a length of time, so the timer counts the slots that carry other
+// requests too. Counted only in free slots, five button edges during a
+// ten-slot hold made it fifteen slots long.
+static void test_release_timer_keeps_time_through_slots_that_carry_requests(void)
+{
+    inj_session_t s;
+    reach_injecting_pad(&s);
+    assert(inj_session_request_absolute_release_in(&s, 10u));
+
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    for (uint32_t fill = 1u; fill <= 5u; ++fill) {
+        assert(inj_session_request_buttons(&s, (uint64_t)(fill & 1u), 0u));
+        (void)next_frame(&s, &type, p);
+        assert(type == INJ_TYPE_BUTTON_STATE);
+    }
+    tick(&s, 4u);  // fills 6..9: not yet
+    assert(s.absolute_releases == 0u);
+    (void)next_frame(&s, &type, p);  // fill 10
+    inj_absolute_payload_t abs;
+    memcpy(&abs, p, sizeof(abs));
+    assert(type == INJ_TYPE_ABSOLUTE && abs.flags == 0u);
+    assert(s.absolute_releases == 1u && s.abs_release_slots == 0u);
+    tick(&s, 4u);  // and only once
+}
+
+// A request in the very slot the release is due in goes first, as before; the
+// release follows in the next free slot instead of being lost.
+static void test_release_timer_waits_one_slot_for_a_request_in_its_own(void)
+{
+    inj_session_t s;
+    reach_injecting_pad(&s);
+    assert(inj_session_request_absolute_release_in(&s, 2u));
+    assert_idle(&s);  // fill 1
+
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    assert(inj_session_request_buttons(&s, 0x1u, 0u));
+    (void)next_frame(&s, &type, p);  // fill 2: the request takes the due slot
+    assert(type == INJ_TYPE_BUTTON_STATE);
+    assert(s.absolute_releases == 0u);
+    (void)next_frame(&s, &type, p);  // fill 3: the release
+    inj_absolute_payload_t abs;
+    memcpy(&abs, p, sizeof(abs));
+    assert(type == INJ_TYPE_ABSOLUTE && abs.flags == 0u);
+    assert(s.absolute_releases == 1u);
+}
+
 // A newly accepted explicit vector owns the ABSOLUTE state, so it supersedes
 // an older timed release instead of being cleared a few fills later.
 static void test_explicit_absolute_supersedes_pending_release_timer(void)
@@ -1404,6 +1452,8 @@ int main(void)
     test_requested_absolute_emits_absolute();
     test_absolute_drops_unmapped_channels_and_refuses_on_a_mouse();
     test_release_timer_emits_mask_zero_when_it_expires();
+    test_release_timer_keeps_time_through_slots_that_carry_requests();
+    test_release_timer_waits_one_slot_for_a_request_in_its_own();
     test_explicit_absolute_supersedes_pending_release_timer();
     test_device_class_follows_the_verdict();
 

@@ -605,6 +605,15 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
         }
         return false;
     case INJ_PHASE_INJECTING: {
+        // pad.hold's timer counts every retired slot, including the ones that
+        // carry a request: a hold is a length of time, and traffic must not
+        // stretch it. It parks at 1 -- due -- until a slot is free to carry
+        // the release.
+        const bool release_due = (s->abs_release_slots == 1u);
+        if (s->abs_release_slots > 1u) {
+            s->abs_release_slots--;
+        }
+
         // A queued one-shot goes out ahead of the drift and without waiting out
         // the pace period: it is a step of a bounded budget whose caller is
         // draining it, not a rate.
@@ -700,16 +709,14 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
             return true;
         }
 
-        // pad.hold's release: counted per retired slot, emitted when it reaches
-        // 0 with the request slot free (a request above took this slot).
-        if (s->abs_release_slots != 0u) {
-            s->abs_release_slots--;
-            if (s->abs_release_slots == 0u) {
-                static const int16_t released[INJ_SESSION_PAD_CHANNELS] = {0};
-                emit_absolute(s, slot, 0u, released);
-                s->absolute_releases++;
-                return true;
-            }
+        // pad.hold's release, in the first slot at or after its time that no
+        // request took.
+        if (release_due) {
+            static const int16_t released[INJ_SESSION_PAD_CHANNELS] = {0};
+            emit_absolute(s, slot, 0u, released);
+            s->abs_release_slots = 0u;
+            s->absolute_releases++;
+            return true;
         }
 
         // The demo drift is a RELATIVE(X|Y): a pad map has no relative entries

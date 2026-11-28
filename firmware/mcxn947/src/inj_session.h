@@ -190,7 +190,9 @@ typedef struct {
 
     // pad.hold: slots until fill_tx emits an ABSOLUTE with mask 0 by itself.
     // 0 = disarmed. Written by the foreground (masked), counted down in the
-    // ISR; a pending request at expiry delays the release by one slot.
+    // ISR on every slot, with or without a request in it; it parks at 1 while
+    // a request holds the slot the release is due in, so the release goes out
+    // in the next free one.
     uint32_t abs_release_slots;
 
     // Diagnostics (monotonic; cleared only by init).
