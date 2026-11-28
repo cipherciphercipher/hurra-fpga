@@ -1226,8 +1226,8 @@ void kmcmd_init(const kmcmd_ops_t *ops)
     s_ops = *ops;
     s_mode = KMCMD_MODE_OFF;
     s_echo_off = false;
-    // 8 kHz High Speed, the rate the injection plane is designed around. An
-    // integrator on a Full Speed link should set 1.
+    // The gateware times a hold on its 125 us link slot counter, so 8 to the
+    // millisecond whatever the device's speed (see kmcmd.h).
     s_reports_per_ms = 8u;
     s_buttons = 0u;
     s_buttons_sent = 0u;

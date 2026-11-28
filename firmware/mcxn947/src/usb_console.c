@@ -444,11 +444,11 @@ void usb_console_init(void)
 {
     console_init(&s_console_ops);
     kmcmd_init(&s_kmcmd_ops);
-    // The injection plane is designed around the High Speed 8 kHz microframe
-    // rate, and this is the only place that figure is declared to kmcmd -- it
-    // has no clock, so it cannot measure it. It is used solely to turn a
-    // click's requested hold in milliseconds into BUTTON_STATE.hold_reports.
-    // A Full Speed link would be 1.
+    // The gateware times a click's hold on its link slot counter, 8 ticks to
+    // the millisecond at every device speed, and this is the only place that
+    // figure is declared to kmcmd -- it has no clock, so it cannot measure it.
+    // It is used solely to turn a click's requested hold in milliseconds into
+    // BUTTON_STATE.hold_reports.
     kmcmd_set_reports_per_ms(8u);
 
     usb_console_hardware_init();

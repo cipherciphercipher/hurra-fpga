@@ -68,6 +68,9 @@ class ReportInjectionDataPlane(Elaboratable):
         self.output_report_id = Signal(8)
 
         self.sof_tick = Signal()
+        #: Free-running 125 us count a timed click's hold is measured against;
+        #: see ``ReportInjectionEngine.hold_clock``.
+        self.hold_clock = Signal(32)
         self.session_active = Signal()
         self.link_ready = Signal()
         #: Bit n: endpoint number n is sending boot-protocol reports. Its
@@ -467,7 +470,7 @@ class ReportInjectionDataPlane(Elaboratable):
             self.report_ready.eq(engine.report_ready),
             engine.sof_tick.eq(self.sof_tick),
             engine.boot_protocol.eq(self.boot_protocol),
-            engine.accepted_report_count.eq(self.accepted_report_count),
+            engine.hold_clock.eq(self.hold_clock),
             monitor.report_valid.eq(engine.output_valid),
             monitor.report_data.eq(engine.output_data),
             monitor.report_first.eq(engine.output_first),
@@ -954,6 +957,11 @@ class CynthionMouseHostTop(Elaboratable):
             injection_plane.sof_tick.eq(host.scheduler.frame_tick),
             injection_plane.session_active.eq(plane_session_active),
             injection_plane.link_ready.eq(plane_link_ready),
+            # Real time, not relayed reports: the slot counter free-runs at one
+            # tick per 125 us whatever the device or the link is doing, so a
+            # timed click lasts what was asked on a still mouse and on a 1 kHz
+            # one alike.
+            injection_plane.hold_clock.eq(spi_link.slot_counter),
             injection_plane.boot_protocol.eq(plane_boot_protocol),
             spi_link.mcu_ready.eq(mcu_ready),
             spi_link.sof_tick.eq(host.scheduler.frame_tick),
@@ -1260,13 +1268,6 @@ def main() -> None:
     # pure Python and runs where no toolchain exists.
     apply_build_environment(enforce_yosys=True)
 
-    from luna import top_level_cli
-
-    top_level_cli(CynthionMouseHostTop)
-
-
-if __name__ == "__main__":
-    main()
     #
     # First, though: where a native tool is missing and its pip-installed
     # YoWASP build is there, point the build at that, so the version guard
@@ -1275,3 +1276,10 @@ if __name__ == "__main__":
     if selected:
         tools = ", ".join(selected.values())
         print(f"hurra-cynthion: using pip-installed {tools} (no native build)", file=sys.stderr)
+    from luna import top_level_cli
+
+    top_level_cli(CynthionMouseHostTop)
+
+
+if __name__ == "__main__":
+    main()

@@ -206,11 +206,13 @@ void kmcmd_init(const kmcmd_ops_t *ops);
 void kmcmd_set_mode(kmcmd_mode_t mode);
 kmcmd_mode_t kmcmd_mode(void);
 
-// Reports per millisecond, used only to turn a click's requested hold in
-// milliseconds into BUTTON_STATE.hold_reports. This module has no clock, so the
-// rate is declared rather than measured: 8 is the High Speed 8 kHz figure the
-// injection plane is designed around, and 1 is the Full Speed case. Setting it
-// to 0 makes a click with an explicit delay refuse instead of guessing.
+// Hold ticks per millisecond, used only to turn a click's requested hold in
+// milliseconds into BUTTON_STATE.hold_reports. Despite the field's name the
+// gateware counts a hold on the link's own slot counter, one tick per 125 us
+// whatever the device's speed or report rate, so the figure is 8 for every
+// device and is declared rather than measured only because this module has no
+// clock. Setting it to 0 makes a click with an explicit delay refuse instead
+// of guessing.
 void kmcmd_set_reports_per_ms(uint32_t reports_per_ms);
 
 // Try to handle one edited console line. `reply` receives a NUL-terminated
