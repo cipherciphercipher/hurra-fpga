@@ -17,6 +17,8 @@ Scenarios (all by default):
   passthrough  with the core held in reset, every report passes byte for byte.
   watchdog     a core that stops loses the link within the watchdog period,
                and the plane is back to passing reports through.
+  restart      a core that crashes is reset until it runs again, and reports
+               pass untouched in between.
   cost         what the loop costs idle and what one command costs, in
                instructions: the figures other cores are scaled from.
   throughput   how many commands a second the console carries, at several
@@ -57,7 +59,12 @@ from common import OUT, REPO, below_normal_priority
 
 sys.path.insert(0, str(REPO / "src"))
 
-from hurra_cynthion.softcore_regs import SLOT_CYCLES, WATCHDOG_SLOTS, Reg  # noqa: E402
+from hurra_cynthion.softcore_regs import (  # noqa: E402
+    RESTART_SLOTS,
+    SLOT_CYCLES,
+    WATCHDOG_SLOTS,
+    Reg,
+)
 from hurra_cynthion.softcore_soc import CORES, RAM_BASE, RAM_BYTES  # noqa: E402
 
 CLOCK_HZ = 60_000_000
@@ -122,6 +129,7 @@ class Sim:
         firmware = REPO / "firmware" / "softcore" / "build" / CORES[core]
         self.elf = Elf(firmware / "firmware.elf")
         rom = self._words((firmware / "rom.bin").read_bytes())
+        self.rom = rom
         image = bytearray((firmware / "ram.bin").read_bytes())
         if console_divisor:
             # The firmware's build constant for the console's bit time.
@@ -476,6 +484,49 @@ def scenario_watchdog(sim: Sim, results: dict) -> None:
         f"{results['watchdog']['link_dropped_after_ms']} ms (watchdog "
         f"{results['watchdog']['watchdog_ms']} ms), the map went with it, and {len(shown)} "
         "reports then passed byte for byte"
+    )
+
+
+def scenario_restart(sim: Sim, results: dict) -> None:
+    """A core that crashes is made harmless, reset, and comes back by itself."""
+    boot_to_ready(sim, results)
+    sim.type("km.left(1)\r")
+    sim.typed()
+    sim.until(lambda: sim.reports, within_ms=5.0, what="the press")
+    # Every instruction becomes an illegal one: the core traps and stops.
+    empty = (ctypes.c_uint32 * 1)(0)
+    sim.lib.sim_load_rom(sim.handle, empty, ctypes.c_uint32(0))
+    lost_ms = sim.until(lambda: not sim.get("link_ready"), within_ms=40.0, what="the link dropping")
+    # Reset after reset finds the same broken program; reports pass meanwhile.
+    restart_ms = RESTART_SLOTS * SLOT_CYCLES * 1000 / CLOCK_HZ
+    sim.clear()
+    for report in NATIVE_REPORTS:
+        sim.mouse_reports(report)
+    sim.run_ms(2.5 * restart_ms)
+    assert [report for _, report in sim.reports] == NATIVE_REPORTS
+    assert not sim.get("link_ready") and not sim.get("map_active")
+    # Mended: the next reset boots it, and it builds the map again unasked.
+    sim.lib.sim_load_rom(sim.handle, sim.rom, ctypes.c_uint32(len(sim.rom)))
+    sim.clear()
+    back_ms = sim.until(lambda: sim.get("map_active"), within_ms=restart_ms + 30.0, what="recovery")
+    sim.run_ms(3.0)
+    sim.clear()
+    sim.type("kmmode makcu\rkm.move(10,0)\r")
+    sim.typed()
+    sim.until(lambda: sim.reports, within_ms=8.0, what="a move after recovery")
+    sim.run_ms(3.0)
+    shown = [report.hex() for _, report in sim.reports]
+    assert shown == ["000a00"], shown  # and the held button did not survive
+    results["restart"] = {
+        "link_dropped_after_ms": round(lost_ms, 2),
+        "restart_period_ms": restart_ms,
+        "map_back_after_ms": round(back_ms, 2),
+        "report_after_recovery": shown[0],
+    }
+    print(
+        f"  core crashed with a button held: link dropped after {lost_ms:.1f} ms, reports passed "
+        f"byte for byte through {2.5 * restart_ms:.0f} ms of failed restarts; program mended: "
+        f"map back {back_ms:.1f} ms later, km.move(10,0) -> {shown[0]}"
     )
 
 
@@ -896,6 +947,7 @@ SCENARIOS = {
     "command": scenario_command,
     "passthrough": scenario_passthrough,
     "watchdog": scenario_watchdog,
+    "restart": scenario_restart,
     "cost": scenario_cost,
     "devices": scenario_devices,
     "descriptors": scenario_descriptors,

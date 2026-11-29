@@ -44,6 +44,10 @@ SLOT_CYCLES = 7_500
 #: exactly as it does today when the controller board is unplugged.
 WATCHDOG_SLOTS = 256  # 32 ms
 
+#: A core that has not said it is alive for this many slots is reset, and
+#: again every this many slots until it does: a stopped core restarts itself.
+RESTART_SLOTS = 512  # 64 ms
+
 #: UART bit time in clock cycles after reset: 115200 baud at 60 MHz.
 UART_DEFAULT_DIVISOR = 521
 
@@ -171,6 +175,7 @@ __all__ = [
     "MEMORY_BASE",
     "PERIPHERAL_BASE",
     "REGISTER_COUNT",
+    "RESTART_SLOTS",
     "SLOT_CYCLES",
     "TAP_BYTES",
     "TAP_DATA_WORDS",

@@ -10,8 +10,8 @@ the prototype is to compare them:
     uses). Five-stage pipeline, separate instruction and data buses.
 ``picorv32``
     PicoRV32, RV32IC, one bus, several cycles an instruction. Its source is
-    not part of any installed package; it is read from
-    ``out/softcore/cores/picorv32/picorv32.v`` when that file has been put there.
+    is the file in ``verilog/`` beside this one (ISC licence, see
+    ``verilog/PROVENANCE.md``). ``picorv32-barrel``, ``-m`` and ``-fastm`` add options.
 
 Memory is two block-RAM arrays the bitstream initialises:
 
@@ -24,11 +24,9 @@ Memory is two block-RAM arrays the bitstream initialises:
 That is 23 of the device's 56 block RAMs, where the design had 28 in use
 already.
 
-Registers (``softcore_bus.py``) are at ``softcore_regs.PERIPHERAL_BASE``. Only
-two address bits are decoded, so each of the three repeats through its part of
-the address space and no address goes unanswered. A prototype's shortcut: a
-finished port would decode fully and stop the core on an address that is
-nobody's.
+Registers (``softcore_bus.py``) are at ``softcore_regs.PERIPHERAL_BASE``.
+Addresses are decoded in full. One that belongs to none of the three is never
+answered, which stops the core; the registers' watchdog then resets it.
 """
 
 from __future__ import annotations
@@ -39,9 +37,17 @@ from pathlib import Path
 from amaranth import ClockSignal, Const, Elaboratable, Instance, Module, Mux, ResetSignal, Signal
 from amaranth.lib.memory import Memory
 
-from .softcore_regs import MEMORY_BASE
+from .softcore_regs import MEMORY_BASE, PERIPHERAL_BASE
 
-__all__ = ["CORES", "RAM_BASE", "RAM_BYTES", "ROM_BYTES", "ControllerCore", "core_source"]
+__all__ = [
+    "CORES",
+    "PICORV32_OPTIONS",
+    "RAM_BASE",
+    "RAM_BYTES",
+    "ROM_BYTES",
+    "ControllerCore",
+    "core_source",
+]
 
 ROM_BYTES = 32 * 1024
 RAM_BASE = 0x1000_0000
@@ -53,6 +59,18 @@ REPO = Path(__file__).resolve().parents[2]
 CORES = {
     "vexriscv-imc": "rv32imc",
     "picorv32": "rv32ic",
+    "picorv32-barrel": "rv32ic",
+    "picorv32-m": "rv32imc",
+    "picorv32-fastm": "rv32imc",
+}
+
+#: What each PicoRV32 variant turns on beyond RV32IC with both traps:
+#: (barrel shifter, serial multiplier, multiplier in DSP blocks, divider).
+PICORV32_OPTIONS = {
+    "picorv32": (0, 0, 0, 0),
+    "picorv32-barrel": (1, 0, 0, 0),
+    "picorv32-m": (0, 1, 0, 1),
+    "picorv32-fastm": (0, 0, 1, 1),
 }
 
 
@@ -63,8 +81,8 @@ def core_source(core: str) -> tuple[str, str]:
         if spec is None or spec.origin is None:
             raise SystemExit("error: the vexriscv-imc core needs the luna-soc package")
         path = Path(spec.origin).parent / "gateware/cpu/verilog/vexriscv/vexriscv_imc.v"
-    elif core == "picorv32":
-        path = REPO / "out/softcore/cores/picorv32/picorv32.v"
+    elif core in PICORV32_OPTIONS:
+        path = Path(__file__).parent / "verilog" / "picorv32.v"
     else:
         raise SystemExit(f"error: unknown core {core!r}; expected one of {', '.join(CORES)}")
     if not path.exists():
@@ -128,9 +146,11 @@ class ControllerCore(Elaboratable):
         data_adr = Signal(30)
         data_sel = Signal(4)
         data_wdata = Signal(32)
-        in_registers = data_adr[29]
-        in_ram = ~data_adr[29] & data_adr[26]
-        in_rom = ~data_adr[29] & ~data_adr[26]
+        # Decoded in full. An address that is nobody's is never answered: the
+        # core waits on it for good, stops saying it is alive, and is reset.
+        in_registers = data_adr[5:] == (PERIPHERAL_BASE >> 7)
+        in_ram = data_adr[12:] == (RAM_BASE >> 14)
+        in_rom = data_adr[13:] == (MEMORY_BASE >> 15)
         ram_store = Signal()  # write the RAM this cycle
         m.d.comb += [
             ram_read.addr.eq(data_adr[: len(ram_read.addr)]),
@@ -242,23 +262,24 @@ class ControllerCore(Elaboratable):
         # running on, and a stopped core is one the watchdog takes the link
         # away from. Compressed instructions are not optional either: the
         # firmware is 28.8 KB with them and 39 KB without, against a 32 KB ROM.
+        barrel, mul, fast_mul, div = PICORV32_OPTIONS[self.core]
         m.submodules.cpu = Instance(
             "picorv32",
             p_ENABLE_COUNTERS=0,
             p_ENABLE_COUNTERS64=0,
             p_ENABLE_REGS_16_31=1,
             p_ENABLE_REGS_DUALPORT=1,
-            p_TWO_STAGE_SHIFT=1,
-            p_BARREL_SHIFTER=0,
+            p_TWO_STAGE_SHIFT=1 - barrel,
+            p_BARREL_SHIFTER=barrel,
             p_TWO_CYCLE_COMPARE=0,
             p_TWO_CYCLE_ALU=0,
             p_COMPRESSED_ISA=1,
             p_CATCH_MISALIGN=1,
             p_CATCH_ILLINSN=1,
             p_ENABLE_PCPI=0,
-            p_ENABLE_MUL=0,
-            p_ENABLE_FAST_MUL=0,
-            p_ENABLE_DIV=0,
+            p_ENABLE_MUL=mul,
+            p_ENABLE_FAST_MUL=fast_mul,
+            p_ENABLE_DIV=div,
             p_ENABLE_IRQ=0,
             p_ENABLE_TRACE=0,
             p_REGS_INIT_ZERO=0,

@@ -190,6 +190,7 @@ class CynthionSpiPlusSoftcoreTop(CynthionMouseHostTop):
             registers.bus_wdata.eq(controller.bus_wdata),
             controller.bus_rdata.eq(registers.bus_rdata),
             controller.bus_ack.eq(registers.bus_ack),
+            controller.hold_reset.eq(registers.core_restart),
         ]
         _request_uart(m, platform, registers)
         return m
@@ -230,6 +231,7 @@ class CynthionSoftcoreTop(Elaboratable):
             registers.bus_wdata.eq(controller.bus_wdata),
             controller.bus_rdata.eq(registers.bus_rdata),
             controller.bus_ack.eq(registers.bus_ack),
+            controller.hold_reset.eq(registers.core_restart),
         ]
         _request_uart(m, platform, registers)
 

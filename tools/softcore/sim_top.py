@@ -116,7 +116,7 @@ class SimTop(Elaboratable):
             plane_scan_tick.eq(registers.slot_start | tracker.opened),
         ]
         m.d.comb += [
-            controller.hold_reset.eq(self.hold_core),
+            controller.hold_reset.eq(self.hold_core | registers.core_restart),
             registers.bus_stb.eq(controller.bus_stb),
             registers.bus_we.eq(controller.bus_we),
             registers.bus_adr.eq(controller.bus_adr),

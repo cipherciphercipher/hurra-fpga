@@ -519,6 +519,9 @@ static void console_service(void)
 
 int main(void)
 {
+    // A restart keeps the RAM as it was, and only .bss is cleared on the way
+    // in: anything with an initial value that this file changes is set here.
+    s_tap_filter = UINT32_MAX;
     inj_session_init(&s_inj);
     console_init(&s_console_ops);
     kmcmd_init(&s_kmcmd_ops);

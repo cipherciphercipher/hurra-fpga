@@ -23,6 +23,7 @@ from .descriptors import MAX_ENDPOINTS
 from .injection_wire import MAX_PAYLOAD
 from .softcore_regs import (
     CMD_PAYLOAD_WORDS,
+    RESTART_SLOTS,
     SLOT_CYCLES,
     TAP_DATA_WORDS,
     UART_DEFAULT_DIVISOR,
@@ -49,12 +50,14 @@ class ControllerRegisters(Elaboratable):
         slot_cycles: int = SLOT_CYCLES,
         watchdog_slots: int = WATCHDOG_SLOTS,
         uart_divisor: int = UART_DEFAULT_DIVISOR,
+        restart_slots: int = RESTART_SLOTS,
     ) -> None:
         self.plane = plane
         self.descriptor_store = descriptor_store
         self.slot_cycles = slot_cycles
         self.watchdog_slots = watchdog_slots
         self.uart_divisor = uart_divisor
+        self.restart_slots = restart_slots
 
         # The bus, from the core.
         self.bus_stb = Signal()
@@ -76,6 +79,10 @@ class ControllerRegisters(Elaboratable):
         #: The controller is running: it wrote CTRL.alive within the last
         #: ``watchdog_slots`` slots. This is what ``mcu_ready`` was.
         self.link_ready = Signal()
+        #: High for one slot each time the controller has been silent for
+        #: ``restart_slots`` slots: the core's reset, so that a core which
+        #: stopped (a trap, an address nobody answers) starts again.
+        self.core_restart = Signal()
         #: One cycle at each 125 us slot boundary, and the count of them: the
         #: engine's hold clock and one of its scan ticks.
         self.slot_start = Signal()
@@ -128,6 +135,13 @@ class ControllerRegisters(Elaboratable):
         with m.If(write & selected(Reg.CTRL)):
             m.d.usb += watchdog.eq(Mux(self.bus_wdata[0], self.watchdog_slots, 0))
         m.d.comb += self.link_ready.eq(watchdog != 0)
+
+        silent = Signal(range(self.restart_slots + 1))
+        with m.If(watchdog != 0):
+            m.d.usb += silent.eq(0)
+        with m.Elif(self.slot_start):
+            m.d.usb += silent.eq(Mux(silent == self.restart_slots, 0, silent + 1))
+        m.d.comb += self.core_restart.eq(silent == self.restart_slots)
 
         # --- UART ----------------------------------------------------------------
         divisor = Signal(16, init=self.uart_divisor)

@@ -103,7 +103,9 @@ def main() -> None:
         "controller": args.controller,
         "cpu": args.cpu if args.controller != "spi" else None,
         "debug_registers": args.debug if args.controller.startswith("softcore") else "full",
-        "read_path": args.read if args.controller != "spi" and args.cpu == "picorv32" else None,
+        "read_path": args.read
+        if args.controller != "spi" and args.cpu.startswith("picorv32")
+        else None,
         "tree": f"{head}{' + uncommitted changes' if dirty else ''}",
         "toolchain": toolchain(),
         "netlist_sha256": hashlib.sha256(logic).hexdigest()[:16],

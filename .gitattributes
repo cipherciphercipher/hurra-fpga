@@ -21,3 +21,4 @@ firmware/ch32h417/vendor/** -whitespace
 #   vendor/tinyusb   hathach/tinyusb 0.20.0 subset   MIT
 # See firmware/mcxn947/PROVENANCE.md.
 firmware/mcxn947/vendor/** -whitespace
+src/hurra_cynthion/verilog/picorv32.v -whitespace -text

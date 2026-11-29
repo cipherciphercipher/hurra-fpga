@@ -366,6 +366,16 @@ API void sim_load(void *handle, const uint32_t *rom, uint32_t rom_words, const u
     }
 }
 
+// Replace the program alone, while the core runs: how a test breaks the
+// firmware (all zeroes is an illegal instruction everywhere) and mends it.
+API void sim_load_rom(void *handle, const uint32_t *rom, uint32_t rom_words) {
+    Sim *sim = (Sim *)handle;
+    auto &rom_memory = CORE_ROM(sim->top);
+    for (uint32_t i = 0; i < rom_memory.depth; ++i) {
+        rom_memory[i].set<uint32_t>(i < rom_words ? rom[i] : 0u);
+    }
+}
+
 // One word of the core's RAM as it is now (for measuring the stack's depth).
 API uint32_t sim_peek_ram(void *handle, uint32_t word) {
     Sim *sim = (Sim *)handle;
