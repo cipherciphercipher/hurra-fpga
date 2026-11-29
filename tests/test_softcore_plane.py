@@ -48,7 +48,7 @@ UART_DIVISOR = 8
 class Harness(Elaboratable):
     """Store -> plane -> relay, the tracker closing the loop, registers on top."""
 
-    def __init__(self) -> None:
+    def __init__(self, **register_options) -> None:
         self.store = DescriptorStore()
         self.plane = RegisterInjectionDataPlane(self.store, max_fields=8)
         self.registers = ControllerRegisters(
@@ -57,6 +57,7 @@ class Harness(Elaboratable):
             slot_cycles=SLOT_CYCLES,
             watchdog_slots=WATCHDOG_SLOTS,
             uart_divisor=UART_DIVISOR,
+            **register_options,
         )
         self.relay = ReportRelay(initial_slot_numbers=(ENDPOINT,), fifo_depth=128)
         self.tracker = ReportOpportunityTracker()

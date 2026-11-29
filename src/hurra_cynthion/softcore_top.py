@@ -31,6 +31,14 @@ them without editing a file:
                               a memory word the cycle it is read; ``registered``
                               holds it in a register for a cycle first, which
                               is slower for the core and easier on timing
+``HURRA_SOFTCORE_CONSOLE``    ``uart`` (default): the UART the debug chip
+                              bridges to the PC, 115200 baud. ``usb``: a USB
+                              serial port of the FPGA's own on CONTROL
+                              (softcore_console.py). No baud rate to agree on
+                              and no pins shared with JTAG, but it needs
+                              ``HURRA_SOFTCORE_DEBUG=none`` to fit, and it
+                              holds the CONTROL connector until the board's
+                              PROGRAM button gives it back to the debug chip
 
 Everything not named above is wired as ``CynthionMouseHostTop`` wires it, and
 that class is untouched: the default build is still byte for byte the design
@@ -57,6 +65,7 @@ from .gateware import CynthionMouseHostTop, connect_clone_to_host
 from .host import BoundedMouseHost
 from .injection_map import MapError
 from .softcore_bus import ControllerRegisters
+from .softcore_console import ConsoleUSBSerial
 from .softcore_plane import RegisterInjectionDataPlane
 from .softcore_soc import CORES, REPO, ControllerCore
 from .types import HostError
@@ -72,6 +81,8 @@ CPU_VAR = "HURRA_SOFTCORE_CPU"
 DEBUG_VAR = "HURRA_SOFTCORE_DEBUG"
 FIRMWARE_VAR = "HURRA_SOFTCORE_FIRMWARE"
 READ_VAR = "HURRA_SOFTCORE_READ"
+CONSOLE_VAR = "HURRA_SOFTCORE_CONSOLE"
+CONSOLES = ("uart", "usb")
 READ_PATHS = ("direct", "registered")
 
 
@@ -221,7 +232,20 @@ class CynthionSoftcoreTop(Elaboratable):
         self.injection_plane = plane
 
         m.submodules.controller = controller = _controller()
-        m.submodules.registers = registers = ControllerRegisters(plane, host.descriptor_store)
+        console = os.environ.get(CONSOLE_VAR, "uart")
+        if console not in CONSOLES:
+            raise SystemExit(
+                f"error: {CONSOLE_VAR}={console!r}; expected one of {', '.join(CONSOLES)}"
+            )
+        debug_registers = os.environ.get(DEBUG_VAR, "full") != "none"
+        if console == "usb" and debug_registers:
+            raise SystemExit(
+                f"error: {CONSOLE_VAR}=usb needs {DEBUG_VAR}=none: the USB console and the "
+                "JTAG debug registers do not fit in the device together"
+            )
+        m.submodules.registers = registers = ControllerRegisters(
+            plane, host.descriptor_store, external_console=console == "usb"
+        )
         self.controller = controller
         self.registers = registers
         m.d.comb += [
@@ -233,7 +257,21 @@ class CynthionSoftcoreTop(Elaboratable):
             controller.bus_ack.eq(registers.bus_ack),
             controller.hold_reset.eq(registers.core_restart),
         ]
-        _request_uart(m, platform, registers)
+        if console == "usb":
+            # The console is the FPGA's own USB serial port on CONTROL.
+            m.submodules.console = usb_console = ConsoleUSBSerial(
+                bus=platform.request("control_phy")
+            )
+            m.d.comb += [
+                registers.console_rx_data.eq(usb_console.rx_data),
+                registers.console_rx_valid.eq(usb_console.rx_valid),
+                usb_console.rx_ready.eq(registers.console_rx_ready),
+                usb_console.tx_data.eq(registers.console_tx_data),
+                usb_console.tx_valid.eq(registers.console_tx_valid),
+                registers.console_tx_ready.eq(usb_console.tx_ready),
+            ]
+        else:
+            _request_uart(m, platform, registers)
 
         # Registered at the plane's edge, for the reasons CynthionMouseHostTop
         # gives. ``link_ready`` is now the registers' watchdog instead of a

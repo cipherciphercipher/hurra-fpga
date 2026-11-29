@@ -51,6 +51,7 @@ class ControllerRegisters(Elaboratable):
         watchdog_slots: int = WATCHDOG_SLOTS,
         uart_divisor: int = UART_DEFAULT_DIVISOR,
         restart_slots: int = RESTART_SLOTS,
+        external_console: bool = False,
     ) -> None:
         self.plane = plane
         self.descriptor_store = descriptor_store
@@ -58,6 +59,7 @@ class ControllerRegisters(Elaboratable):
         self.watchdog_slots = watchdog_slots
         self.uart_divisor = uart_divisor
         self.restart_slots = restart_slots
+        self.external_console = external_console
 
         # The bus, from the core.
         self.bus_stb = Signal()
@@ -75,6 +77,18 @@ class ControllerRegisters(Elaboratable):
         self.uart_rx = Signal(init=1)
         self.uart_tx = Signal(init=1)
         self.uart_tx_enable = Signal()
+
+        # With ``external_console`` there is no UART here. Console bytes come
+        # and go through these instead (softcore_console.py), each taken on a
+        # cycle with its valid and its ready, so that a full FIFO makes the
+        # sender wait and nothing is dropped. The registers the firmware
+        # uses are the same either way.
+        self.console_rx_data = Signal(8)
+        self.console_rx_valid = Signal()
+        self.console_rx_ready = Signal()
+        self.console_tx_data = Signal(8)
+        self.console_tx_valid = Signal()
+        self.console_tx_ready = Signal()
 
         #: The controller is running: it wrote CTRL.alive within the last
         #: ``watchdog_slots`` slots. This is what ``mcu_ready`` was.
@@ -148,58 +162,72 @@ class ControllerRegisters(Elaboratable):
         with m.If(write & selected(Reg.UART_DIVISOR)):
             m.d.usb += divisor.eq(self.bus_wdata[:16])
 
-        # Transmit: start bit, eight data bits LSB first, stop bit.
-        tx_shift = Signal(10, init=0x3FF)
-        tx_bits = Signal(range(11))
-        tx_timer = Signal(16)
-        tx_busy = tx_bits != 0
-        m.d.comb += [self.uart_tx.eq(tx_shift[0]), self.uart_tx_enable.eq(tx_busy)]
-        with m.If(tx_busy):
-            with m.If(tx_timer == 0):
+        if self.external_console:
+            m.submodules.rx_fifo = rx_fifo = DomainRenamer("usb")(
+                SyncFIFOBuffered(width=8, depth=UART_RX_DEPTH)
+            )
+            rx_overflow = Signal()  # never set: the sender is made to wait
+            tx_busy = ~self.console_tx_ready
+            m.d.comb += [
+                rx_fifo.w_data.eq(self.console_rx_data),
+                rx_fifo.w_en.eq(self.console_rx_valid & rx_fifo.w_rdy),
+                self.console_rx_ready.eq(rx_fifo.w_rdy),
+                self.console_tx_data.eq(self.bus_wdata[:8]),
+                self.console_tx_valid.eq(write & selected(Reg.UART_DATA)),
+            ]
+        else:
+            # Transmit: start bit, eight data bits LSB first, stop bit.
+            tx_shift = Signal(10, init=0x3FF)
+            tx_bits = Signal(range(11))
+            tx_timer = Signal(16)
+            tx_busy = tx_bits != 0
+            m.d.comb += [self.uart_tx.eq(tx_shift[0]), self.uart_tx_enable.eq(tx_busy)]
+            with m.If(tx_busy):
+                with m.If(tx_timer == 0):
+                    m.d.usb += [
+                        tx_shift.eq(Cat(tx_shift[1:], 1)),
+                        tx_bits.eq(tx_bits - 1),
+                        tx_timer.eq(divisor - 1),
+                    ]
+                with m.Else():
+                    m.d.usb += tx_timer.eq(tx_timer - 1)
+            with m.Elif(write & selected(Reg.UART_DATA)):
                 m.d.usb += [
-                    tx_shift.eq(Cat(tx_shift[1:], 1)),
-                    tx_bits.eq(tx_bits - 1),
+                    tx_shift.eq(Cat(0, self.bus_wdata[:8], 1)),
+                    tx_bits.eq(10),
                     tx_timer.eq(divisor - 1),
                 ]
-            with m.Else():
-                m.d.usb += tx_timer.eq(tx_timer - 1)
-        with m.Elif(write & selected(Reg.UART_DATA)):
-            m.d.usb += [
-                tx_shift.eq(Cat(0, self.bus_wdata[:8], 1)),
-                tx_bits.eq(10),
-                tx_timer.eq(divisor - 1),
-            ]
 
-        # Receive: sample each bit in its middle; a start bit that is gone by
-        # then was a glitch, and a byte with no stop bit is dropped.
-        rx = Signal(init=1)
-        m.submodules.rx_sync = FFSynchronizer(self.uart_rx, rx, o_domain="usb", init=1)
-        m.submodules.rx_fifo = rx_fifo = DomainRenamer("usb")(
-            SyncFIFOBuffered(width=8, depth=UART_RX_DEPTH)
-        )
-        rx_active = Signal()
-        rx_bits = Signal(range(10))
-        rx_timer = Signal(16)
-        rx_shift = Signal(8)
-        rx_overflow = Signal()
-        m.d.comb += rx_fifo.w_data.eq(rx_shift)
-        with m.If(~rx_active):
-            with m.If(~rx):
-                m.d.usb += [rx_active.eq(1), rx_bits.eq(0), rx_timer.eq(divisor >> 1)]
-        with m.Elif(rx_timer != 0):
-            m.d.usb += rx_timer.eq(rx_timer - 1)
-        with m.Else():
-            m.d.usb += rx_timer.eq(divisor - 1)
-            with m.If(rx_bits == 0):
-                m.d.usb += [rx_bits.eq(1), rx_active.eq(~rx)]
-            with m.Elif(rx_bits != 9):
-                m.d.usb += [rx_shift.eq(Cat(rx_shift[1:], rx)), rx_bits.eq(rx_bits + 1)]
+            # Receive: sample each bit in its middle; a start bit that is gone by
+            # then was a glitch, and a byte with no stop bit is dropped.
+            rx = Signal(init=1)
+            m.submodules.rx_sync = FFSynchronizer(self.uart_rx, rx, o_domain="usb", init=1)
+            m.submodules.rx_fifo = rx_fifo = DomainRenamer("usb")(
+                SyncFIFOBuffered(width=8, depth=UART_RX_DEPTH)
+            )
+            rx_active = Signal()
+            rx_bits = Signal(range(10))
+            rx_timer = Signal(16)
+            rx_shift = Signal(8)
+            rx_overflow = Signal()
+            m.d.comb += rx_fifo.w_data.eq(rx_shift)
+            with m.If(~rx_active):
+                with m.If(~rx):
+                    m.d.usb += [rx_active.eq(1), rx_bits.eq(0), rx_timer.eq(divisor >> 1)]
+            with m.Elif(rx_timer != 0):
+                m.d.usb += rx_timer.eq(rx_timer - 1)
             with m.Else():
-                m.d.usb += rx_active.eq(0)
-                with m.If(rx):
-                    m.d.comb += rx_fifo.w_en.eq(1)
-                    with m.If(~rx_fifo.w_rdy):
-                        m.d.usb += rx_overflow.eq(1)
+                m.d.usb += rx_timer.eq(divisor - 1)
+                with m.If(rx_bits == 0):
+                    m.d.usb += [rx_bits.eq(1), rx_active.eq(~rx)]
+                with m.Elif(rx_bits != 9):
+                    m.d.usb += [rx_shift.eq(Cat(rx_shift[1:], rx)), rx_bits.eq(rx_bits + 1)]
+                with m.Else():
+                    m.d.usb += rx_active.eq(0)
+                    with m.If(rx):
+                        m.d.comb += rx_fifo.w_en.eq(1)
+                        with m.If(~rx_fifo.w_rdy):
+                            m.d.usb += rx_overflow.eq(1)
         with m.If(write & selected(Reg.UART_STATUS) & self.bus_wdata[2]):
             m.d.usb += rx_overflow.eq(0)
         m.d.comb += rx_fifo.r_en.eq(read & selected(Reg.UART_DATA) & rx_fifo.r_rdy)
