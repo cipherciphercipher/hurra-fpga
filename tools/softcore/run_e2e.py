@@ -53,7 +53,7 @@ import time
 
 from build_firmware import Elf
 from build_sim import READ_PATHS, build_name, library_path
-from common import OUT, REPO
+from common import OUT, REPO, below_normal_priority
 
 sys.path.insert(0, str(REPO / "src"))
 
@@ -911,6 +911,7 @@ def main() -> None:
     parser.add_argument("--read", default="direct", choices=READ_PATHS)
     parser.add_argument("--optimise", default="-O1")
     args = parser.parse_args()
+    below_normal_priority()  # the long scenarios hold a processor for twenty minutes
 
     out = OUT / "e2e" / build_name(args.core, args.read)
     out.mkdir(parents=True, exist_ok=True)
