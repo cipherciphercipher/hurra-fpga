@@ -20,9 +20,20 @@ Scenarios (all by default):
   cost         what the loop costs idle and what one command costs, in
                instructions: the figures other cores are scaled from.
   throughput   how many commands a second the console carries, at several
-               baud rates, with replies on and off.
+               baud rates, with replies on and off: a burst of 200.
+  sustained    1,000 commands with nothing in between at the standard baud
+               rates. `throughput`'s 200 show what the buffers on the way
+               absorb; a rate at which all 1,000 arrive is one the core keeps
+               up with.
+  devices      every descriptor the firmware's own tests use is plugged in:
+               three mice, a gamepad and a keyboard. Each mouse must take a
+               typed move in the field its descriptor names.
+  descriptors  the longest the firmware's loop stays away while it works a
+               descriptor out, up to the 2 KB it accepts: the slowest thing
+               it does in one go, which has to fit inside the watchdog.
 
-Each prints what it measured; the figures are also written to
+The first four take a minute between them; `throughput` and `sustained` take
+about ten and twenty. Each prints what it measured; the figures are also written to
 out/softcore/e2e/<build>/results.json. Times are clock cycles of the 60 MHz
 domain converted to microseconds; instruction counts are the core's own
 retirement signal, counted every cycle. A scenario that does not behave as
@@ -612,12 +623,284 @@ def scenario_throughput(sim: Sim, results: dict) -> None:
     results["throughput"] = rows
 
 
+def scenario_sustained(sim: Sim, results: dict) -> None:
+    """Whether the console keeps up when commands never stop coming.
+
+    The 200 commands of `throughput` are few enough for the buffers on the way
+    to hide a core that is too slow. This sends 1,000 `km.move(1,0)` with
+    nothing in between, at the standard baud rates, and counts what arrives:
+    a rate at which all 1,000 do is one the core sustains.
+    """
+    line = "km.move(1,0)\r"
+    count = 1000
+    rows = []
+    for baud in (115_200, 230_400, 460_800, 921_600):
+        for echo in (False, True):
+            divisor = round(CLOCK_HZ / baud)
+            run = Sim(sim.core, sim.optimise, read=sim.read, console_divisor=divisor)
+            try:
+                boot_to_ready(run, {})
+                if not echo:
+                    run.type("km.echo(0)\r")
+                    run.typed()
+                    run.run_ms(2.0)
+                run.clear()
+                started = run.get("cycle")
+                run.type(line * count)
+                finished = run.typed(within_ms=3000.0)
+
+                def delivered(run: Sim = run) -> int:
+                    return sum(report[1] for _, report in run.reports if len(report) == 3)
+
+                with contextlib.suppress(AssertionError):  # a shortfall is reported below
+                    run.until(
+                        lambda delivered=delivered: delivered() >= count,
+                        within_ms=300.0,
+                        what="every count",
+                    )
+                run.run_ms(4.0)
+                seconds = (finished - started) / CLOCK_HZ
+                row = {
+                    "baud": baud,
+                    "actual_baud": round(CLOCK_HZ / divisor),
+                    "replies": "on" if echo else "off",
+                    "commands_sent": count,
+                    "commands_per_second_offered": round(count / seconds),
+                    "counts_delivered": delivered(),
+                    "reports": sum(1 for _, report in run.reports if len(report) == 3),
+                }
+                rows.append(row)
+                print(
+                    f"  {baud:>9} baud, replies {row['replies']:>3}: "
+                    f"{row['commands_per_second_offered']:>6} commands/s for "
+                    f"{seconds * 1000:.0f} ms, {row['counts_delivered']:>4} of {count} counts "
+                    f"delivered in {row['reports']} reports",
+                    flush=True,
+                )
+            finally:
+                run.close()
+    results["sustained"] = rows
+
+
+#: What is plugged in, its descriptor among the firmware's test fixtures, and
+#: the report `km.move(10,0)` must put out while it lies still: worked out by
+#: hand from the layout hid_fixtures.h documents for each, not from the code
+#: under test. None: the firmware must not treat it as a mouse.
+DEVICES = (
+    ("boot mouse, 3-byte reports", "HID_FIXTURE_BOOT_MOUSE", "000a00"),
+    (
+        "gaming mouse: report ID 2, 16-bit axes, wheel and pan",
+        "HID_FIXTURE_ID_MOUSE_16BIT",
+        "02000a0000000000",
+    ),
+    ("mouse with 12-bit axes across byte boundaries", "HID_FIXTURE_MOUSE_12BIT", "000a0000"),
+    ("gamepad, report ID 1, 64-byte reports", "HID_FIXTURE_GAMEPAD_DS4_SHAPED", None),
+    ("boot keyboard", "HID_FIXTURE_BOOT_KEYBOARD", None),
+)
+
+
+def move_on(run: Sim) -> list[str]:
+    """Type `km.move(10,0)` and return the reports that follow, as hex."""
+    run.clear()
+    run.type("kmmode makcu\r")
+    run.expect_console("kmmode makcu\r\n>>> ")
+    run.clear()
+    run.type("km.move(10,0)\r")
+    run.typed()
+    run.expect_console("\r\n>>> ")
+    with contextlib.suppress(AssertionError):  # no report is an answer too
+        run.until(lambda: run.reports, within_ms=5.0, what="a report")
+    run.run_ms(3.0)
+    return [report.hex() for _, report in run.reports]
+
+
+def scenario_devices(sim: Sim, results: dict) -> None:
+    """Every descriptor the firmware's own tests use, parsed on the core.
+
+    The other scenarios plug in the simplest mouse there is. This plugs in
+    each fixture in turn and records whether the core's firmware built a map
+    for it, how long that took, how deep the stack went doing it, and, for a
+    mouse, that a typed move lands in the field its descriptor names.
+    """
+    rows = []
+    for what, name, expected in DEVICES:
+        descriptor = fixture(name)
+        run = Sim(sim.core, sim.optimise, read=sim.read)
+        try:
+            run.power_on()
+            run.plug_in_mouse(descriptor)
+            committed_ms = None
+            with contextlib.suppress(AssertionError):
+                committed_ms = run.until(
+                    lambda run=run: run.get("map_active"), within_ms=60.0, what="map commit"
+                )
+            if committed_ms is None:
+                # The firmware calls a device "not a mouse" only once its
+                # descriptors have been quiet for 64 ms (inj_session.h,
+                # INJ_SESSION_SETTLE_SLOTS); ask after that, not around it.
+                run.run_ms(10.0)
+            run.expect_console("hurra> ")
+            shown = move_on(run)
+            row = {
+                "device": what,
+                "fixture": name,
+                "descriptor_bytes": len(descriptor),
+                "map_committed_after_ms": None if committed_ms is None else round(committed_ms, 2),
+                "move_reply": run.console_text,
+                "reports_after_move": shown,
+                "stack_bytes_used": run.stack_bytes_used(),
+            }
+            if expected is not None:
+                assert committed_ms is not None, f"no map for the {what}"
+                assert shown == [expected], (what, shown)
+            else:
+                # A pad gets a map and a keyboard does not; neither is a mouse.
+                is_keyboard = name == "HID_FIXTURE_BOOT_KEYBOARD"
+                assert (committed_ms is None) == is_keyboard, (what, committed_ms)
+                assert not shown, (what, shown)
+                assert "km.move(!nomouse)" in run.console_text, (what, run.console_text)
+            rows.append(row)
+            map_text = (
+                "no map" if committed_ms is None else f"map committed after {committed_ms:.2f} ms"
+            )
+            print(
+                f"  {what} ({len(descriptor)}-byte descriptor): {map_text}; km.move(10,0) -> "
+                f"reports {shown}, reply {run.console_text!r}; stack "
+                f"{row['stack_bytes_used']} bytes",
+                flush=True,
+            )
+        finally:
+            run.close()
+    results["devices"] = rows
+
+
+#: hid_fields.h HID_FIELDS_MAX_REPORT_IDS: input report IDs one descriptor may use.
+MAX_INPUT_IDS = 16
+#: How often `descriptors` looks whether the loop has come round, in microseconds.
+WATCH_STEP_US = 25
+
+
+def vendor_collection(report_id: int, *, feature: bool) -> bytes:
+    """A vendor-defined application with one 63-byte report, as gaming devices carry."""
+    return bytes([
+        0x06, 0x00, 0xFF,  # Usage Page (Vendor 0xFF00)
+        0x09, 0x01,        # Usage (1)
+        0xA1, 0x01,        # Collection (Application)
+        0x85, report_id,   #   Report ID
+        0x09, 0x02,        #   Usage (2)
+        0x15, 0x00,        #   Logical Minimum (0)
+        0x26, 0xFF, 0x00,  #   Logical Maximum (255)
+        0x75, 0x08,        #   Report Size (8)
+        0x95, 0x3F,        #   Report Count (63)
+        0xB1 if feature else 0x81, 0x02,  # Feature or Input (Data, Var, Abs)
+        0xC0,              # End Collection
+    ])  # fmt: skip
+
+
+def long_descriptor(name: str, target_bytes: int, *, first_id: int, input_ids_used: int) -> bytes:
+    """A fixture followed by vendor reports, up to a size, inside the firmware's limits.
+
+    Vendor input reports first, as many as the walker's report-ID table has
+    room for, then vendor feature reports, which is how a real descriptor
+    grows long (a DualShock 4's 507 bytes are mostly feature reports).
+    """
+    descriptor = bytearray(fixture(name))
+    report_id = first_id
+    inputs = input_ids_used
+    while len(descriptor) + len(vendor_collection(report_id, feature=True)) <= target_bytes:
+        feature = inputs >= MAX_INPUT_IDS - 1
+        descriptor += vendor_collection(report_id, feature=feature)
+        inputs += 0 if feature else 1
+        report_id += 1
+    return bytes(descriptor)
+
+
+def watch(run: Sim, milliseconds: float) -> tuple[int, float | None]:
+    """(longest stretch without a loop pass in us, ms until the map was committed)."""
+    longest = current = 0
+    committed = None
+    passes = run.loop_passes()
+    for step in range(int(milliseconds * 1000 / WATCH_STEP_US)):
+        run.run(WATCH_STEP_US * CLOCK_HZ // 1_000_000)
+        now = run.loop_passes()
+        if now == passes:
+            current += WATCH_STEP_US
+        else:
+            longest = max(longest, current + WATCH_STEP_US)
+            current = 0
+        passes = now
+        if committed is None and run.get("map_active"):
+            committed = (step + 1) * WATCH_STEP_US / 1000
+    return max(longest, current), committed
+
+
+def scenario_descriptors(sim: Sim, results: dict) -> None:
+    """How long the loop stays away while the firmware works a descriptor out.
+
+    Judging a descriptor (both layout compilers, then building the map) is
+    done in one go, and while it runs nothing else does: not the console, and
+    not the write that tells the plane the core is alive. On a core this slow
+    that step has to be shown to fit inside the watchdog, for the largest
+    descriptor the firmware accepts. Measured to within one watch step.
+    """
+    devices = [
+        ("boot mouse", fixture("HID_FIXTURE_BOOT_MOUSE"), "000a00"),
+        ("gaming mouse, report ID", fixture("HID_FIXTURE_ID_MOUSE_16BIT"), "02000a0000000000"),
+        ("gamepad", fixture("HID_FIXTURE_GAMEPAD_DS4_SHAPED"), None),
+        ("boot keyboard", fixture("HID_FIXTURE_BOOT_KEYBOARD"), None),
+        (
+            "gamepad + vendor feature reports, to a DualShock 4's 507 bytes",
+            long_descriptor("HID_FIXTURE_GAMEPAD_DS4_SHAPED", 507, first_id=6, input_ids_used=16),
+            None,
+        ),
+    ]
+    for size in (512, 1024, 2048):
+        devices.append((
+            f"gaming mouse + vendor reports, to {size} bytes",
+            long_descriptor("HID_FIXTURE_ID_MOUSE_16BIT", size, first_id=3, input_ids_used=1),
+            "02000a0000000000",
+        ))  # fmt: skip
+    watchdog_us = WATCHDOG_SLOTS * SLOT_CYCLES * 1_000_000 // CLOCK_HZ
+    rows = []
+    for what, descriptor, expected in devices:
+        run = Sim(sim.core, sim.optimise, read=sim.read)
+        try:
+            run.power_on()
+            run.plug_in_mouse(descriptor)
+            longest, committed = watch(run, 80.0)
+            assert run.get("link_ready"), f"the watchdog ran out on the {what}"
+            assert longest < watchdog_us, (what, longest)
+            shown = move_on(run)
+            assert shown == ([expected] if expected else []), (what, shown)
+            row = {
+                "device": what,
+                "descriptor_bytes": len(descriptor),
+                "longest_stretch_without_a_loop_pass_us": longest,
+                "map_committed_after_ms": committed,
+                "reports_after_move": shown,
+                "stack_bytes_used": run.stack_bytes_used(),
+            }
+            rows.append(row)
+            print(
+                f"  {what} ({len(descriptor)} bytes): longest stretch without a loop pass "
+                f"{longest} us of the watchdog's {watchdog_us}; map "
+                f"{f'after {committed:.2f} ms' if committed else 'none'}; km.move(10,0) -> {shown}",
+                flush=True,
+            )
+        finally:
+            run.close()
+    results["descriptors"] = rows
+
+
 SCENARIOS = {
     "command": scenario_command,
     "passthrough": scenario_passthrough,
     "watchdog": scenario_watchdog,
     "cost": scenario_cost,
+    "devices": scenario_devices,
+    "descriptors": scenario_descriptors,
     "throughput": scenario_throughput,
+    "sustained": scenario_sustained,
 }
 
 

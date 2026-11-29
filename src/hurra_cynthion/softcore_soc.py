@@ -15,11 +15,14 @@ the prototype is to compare them:
 
 Memory is two block-RAM arrays the bitstream initialises:
 
-* a program ROM at ``softcore_regs.MEMORY_BASE``, 32 KB. At a power-of-two
-  depth yosys builds it from sixteen 8192x2 block RAMs with no read
-  multiplexer at all, which matters in a design this full;
+* a program ROM at ``softcore_regs.MEMORY_BASE``, 32 KB. yosys builds it from
+  fifteen block RAMs, 2048 words of 9 bits each, with a four-way multiplexer
+  on what they read;
 * a data RAM at ``RAM_BASE``, 16 KB, holding constants, variables and the
-  stack: eight 4096x4 block RAMs.
+  stack: eight block RAMs of 4096 words of 4 bits.
+
+That is 23 of the device's 56 block RAMs, where the design had 28 in use
+already.
 
 Registers (``softcore_bus.py``) are at ``softcore_regs.PERIPHERAL_BASE``. Only
 two address bits are decoded, so each of the three repeats through its part of
@@ -80,12 +83,11 @@ class ControllerCore(Elaboratable):
     """One core, its ROM and RAM, and a master port onto the register bus.
 
     ``registered_read`` applies to PicoRV32 only. Wired directly (the
-    default, and what every simulated figure was measured with), a word read
-    from a block RAM runs straight into the core's instruction decoder: 4.1 ns
-    out of the block RAM, a route across the die, then the decoder. With
-    ``registered_read`` the word is held in a register for a cycle first:
-    three clock cycles per memory access instead of two, and a path that
-    starts beside the core.
+    default), a word read from a block RAM runs straight into the core's
+    instruction decoder: 4.1 ns out of the block RAM, the ROM's multiplexer, a
+    route across the die, then the decoder. With ``registered_read`` the word
+    is held in a register for a cycle first: three clock cycles per memory
+    access instead of two, and a path that starts beside the core.
     """
 
     def __init__(self, *, core: str, rom: bytes, ram: bytes, registered_read: bool = False) -> None:
