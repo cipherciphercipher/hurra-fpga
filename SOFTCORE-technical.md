@@ -621,3 +621,55 @@ extra-seed runs at `a16ef89`, with the same netlist hashes. `6da51c1` changes a 
 `softcore_soc.py` and no logic: re-elaborated after it, `pico-registered-debug` has the same
 netlist hash, `580b07d11e135639`. The simulation figures were reproduced with the tools as
 committed.
+
+## Addendum: after the study
+
+Commits `c9cf985` and `ae5908e`, then the Makefile, README and this addendum. Nothing was run
+on hardware.
+
+- **`c9cf985`**: `picorv32.v` is in the repository byte for byte (`src/hurra_cynthion/verilog/`,
+  provenance beside it; `git ls-files -s` shows the upstream blob hash). A core silent for 512
+  slots (64 ms) is reset, and again every 64 ms until it writes `CTRL.alive`. Addresses are
+  decoded in full, and one that is nobody's is never acknowledged, which stops the core and so
+  restarts it. `run_e2e.py restart` zeroes the ROM under a running core with a button held:
+  link dropped after 32 ms, reports byte-identical through 160 ms of failed restarts, map back
+  37 ms after the ROM is restored, `km.move(10,0)` gives `000a00`.
+- **`ae5908e`**: `HURRA_SOFTCORE_CONSOLE=usb`, a CDC-ACM console on `control_phy`
+  (`softcore_console.py`): Full Speed, 64-byte packets, a packet closed when the controller
+  pauses, receive flow-controlled, Apollo's advertiser for the port. Needs
+  `HURRA_SOFTCORE_DEBUG=none`. Simulated: the bytes-to-packets part and the registers
+  (`tests/test_softcore_console.py`, 9 tests). Not simulated: LUNA's USB device and the
+  hand-over to the debug chip. With the UART console the netlist is unchanged.
+- **`make softcore`** builds the firmware (zig) and then the bitstream with PicoRV32 and the
+  registered read. The recipe was not run through `make` here (there is none on this machine);
+  its two commands were.
+
+Place-and-route at `c9cf985`, PicoRV32, registered read, grade 8 unless noted, seeds 2/1/3/4:
+
+| Build | Logic cells | fmax (MHz) |
+|---|---|---|
+| UART console, debug registers kept, twelve seeds 1 to 12 | 23,017 (95%) | 66.13, 66.23, 64.48, 71.19, 64.82, 66.18, 68.54, 64.35, 67.49, 66.08, 66.40, 69.00: 12 of 12 pass |
+| with a barrel shifter | 23,149 | 67.19, 71.18, 71.09, 68.89 |
+| with serial multiply and divide (RV32IMC firmware) | 24,264 (99.9%) | 71.59, 71.54, 70.49, 74.17 |
+| USB console, no debug registers | 23,520 (97%) | 73.11, 69.10, 70.31, 72.25 |
+| **Speed grade 6**: today's design | 22,178 | 56.80, 54.36, 56.31, 54.91: all FAIL |
+| **Speed grade 6**: UART console, debug registers kept | 23,017 | 50.40, 49.45, 52.95, 52.34: all FAIL |
+| **Speed grade 6**: USB console, no debug registers | 23,520 | 56.45, 51.77, 49.50, 55.90: all FAIL |
+
+The grade 6 and option runs were made from an exported copy of `c9cf985` with the runner
+given a `--speed` override; the schematic in the cynthion-hardware repository names the part
+`LFE5U-12F-6BG256C`. At grade 6 the soft core's critical paths are in `device`, `host` and the
+injection plane with 13 to 15 ns of routing, not in the core.
+
+Simulated at `c9cf985` (registered read): 8.34 M instructions a second; one `km.move(1,0)`
+costs 6,894 instructions as built, 6,889 with the barrel shifter, 6,224 with multiply and
+divide, 6,282 with the DSP multiplier (that variant was simulated and not placed). RV32I and
+RV32IM without compressed instructions were not built: the program is 39 to 41 KB, which is
+18 to 22 block RAMs instead of 15, and 28 are free for ROM, RAM and FIFO together.
+
+Known and not fixed: the firmware's constants (`.rodata`, 3,380 bytes) are in RAM and
+writable, so a crash that overwrote them leaves them wrong after a restart, until the FPGA is
+reloaded. The JTAG debug registers and the UART console share two wires on the board. The
+board's debug chip takes the CONTROL connector back on the PROGRAM button (Cynthion docs),
+which is the only way back to `apollo` from the USB-console build. Verification since
+`bf8ed24`: lint and the 17 soft-core tests; the full suite was not re-run.

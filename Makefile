@@ -1,5 +1,5 @@
 .PHONY: build container container-image container-synth container-sweep firmware \
-        firmware-check firmware-test lint package rtlil test verify
+        firmware-check firmware-test lint package rtlil softcore softcore-firmware test verify
 
 # Pinned ECP5 toolchain image. yosys >= 0.60 is load-bearing; see docker/README.md.
 IMAGE ?= ecp5-toolchain:2026-09-01
@@ -10,6 +10,19 @@ build:
 	@test -n "$(LUNA_PLATFORM)" || { echo "error: LUNA_PLATFORM is not set. For a Cynthion r1.4, run LUNA_PLATFORM=cynthion.gateware.platform:CynthionPlatformRev1D4 make build"; exit 2; }
 	mkdir -p build
 	PYTHONPATH=src python3 -m hurra_cynthion.gateware --output build/hurra-cynthion.bit
+
+# The Cynthion-alone build: a PicoRV32 inside the FPGA runs the controller
+# firmware, and no controller board or SPI link is used. See SOFTCORE.md.
+# The firmware is compiled with zig (pip install ziglang) and built into the
+# bitstream, so it is made first.
+softcore-firmware:
+	python3 tools/softcore/build_firmware.py --isa rv32ic
+
+softcore: softcore-firmware
+	@test -n "$(LUNA_PLATFORM)" || { echo "error: LUNA_PLATFORM is not set. For a Cynthion r1.4, run LUNA_PLATFORM=cynthion.gateware.platform:CynthionPlatformRev1D4 make softcore"; exit 2; }
+	mkdir -p build
+	HURRA_CONTROLLER=softcore HURRA_SOFTCORE_CPU=picorv32 HURRA_SOFTCORE_READ=registered \
+	  PYTHONPATH=src python3 -m hurra_cynthion.gateware --output build/hurra-cynthion-softcore.bit
 
 firmware:
 	$(MAKE) -C firmware/ch32h417 clean all

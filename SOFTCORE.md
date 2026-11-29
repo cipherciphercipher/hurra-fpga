@@ -22,6 +22,43 @@ The numbers come from two places:
 
 "Today" means this fork as it is. "Soft core" means the prototype.
 
+## Update: from study to a version that builds
+
+After the study below, the prototype was carried on into something that builds with one
+command (`make softcore`, see the README). It still has never run on a board.
+
+| Added since the study | Result |
+|---|---|
+| PicoRV32 is now in the repository | a fresh copy of the repo builds; the file is unchanged from its source and its checksum is recorded beside it |
+| A stopped processor restarts by itself | in simulation: reports pass through untouched while it is down, and commands work again once it is back |
+| A bad memory address stops the processor | it then restarts, instead of running on |
+| Twelve trial builds of that version | all 12 pass, 64.4 to 71.2 MHz |
+| A second console: the chip as a USB serial port itself | fits without the debug registers (97%), four trial builds at 69.1 to 73.1 MHz. Needed for the MAKCU Python client, which asks for a serial speed the debug chip's port cannot do |
+
+**The honest part about speed.** The chip fitted on the board is a slower grade than the one
+every build of this project assumes. Run against the slower grade's figures, nothing reaches
+60 MHz, today's design included:
+
+| | Faster grade's figures (what the project builds against) | Fitted grade's figures |
+|---|---|---|
+| Today's design | 69.3 to 73.7 MHz | 54.4 to 56.8 MHz |
+| Soft core | 64.4 to 71.2 MHz | 49.5 to 53.0 MHz |
+| Soft core with the USB console | 69.1 to 73.1 MHz | 49.5 to 56.5 MHz |
+| Needed | 60 MHz | 60 MHz |
+
+The project has always known this about today's design and builds against the faster figures
+anyway. The soft core is about 4 MHz slower than today's design on the stricter figures, so it
+has less to spare. Whether that is enough can only be found out on a board.
+
+**The PicoRV32 options that were asked about.** The plain one is the right one:
+
+| PicoRV32 | Chip logic used | Four trial builds (MHz) | What it buys |
+|---|---|---|---|
+| Plain, as built | 23,017 (95%) | 64.5 to 71.2 | - |
+| With a barrel shifter | 23,149 (95%) | 67.2 to 71.2 | commands 1% faster |
+| With multiply and divide | 24,264 (99.9%) | 70.5 to 74.2 | commands take 10% fewer steps, and the chip is full |
+| Without short instructions | does not fit | - | the program needs more memory blocks than are free |
+
 ## The answer
 
 **Yes. It fits and it works in simulation, with the PicoRV32 processor, as long as the SPI link
@@ -31,10 +68,10 @@ big to be safe.
 | | Today | Soft core (PicoRV32) |
 |---|---|---|
 | Boards needed | Cynthion + controller board + wiring | Cynthion alone |
-| Chip logic used (of 24,288 cells) | 22,178 (91%) | 22,935 (94%) |
-| Chip flip-flops | 8,605 | 8,661 |
+| Chip logic used (of 24,288 cells) | 22,178 (91%) | 23,017 (95%) |
+| Chip flip-flops | 8,605 | 8,685 |
 | Chip block memory (of 56) | 28 | 52 |
-| Top speed of the design (needs 60 MHz), eight trial builds | 69.3 to 73.7 MHz | 63.0 to 72.0 MHz, all eight pass |
+| Top speed of the design (needs 60 MHz), trial builds | 69.3 to 73.7 MHz | 64.4 to 71.2 MHz, all twelve pass |
 | `km.move(10,0)` typed on the console reaches the PC | yes (the fork's own tests) | yes, in simulation, 0.7 ms after Enter |
 | Reports pass through untouched when no controller is running | yes | yes |
 | Console | USB serial port on the controller board | serial port through the Cynthion's debug chip, 115,200 baud |
@@ -43,12 +80,13 @@ big to be safe.
 
 Three things to weigh before deciding:
 
-1. **The chip ends up nearly full**: 6% of its logic and 4 of its 56 memory blocks are left,
+1. **The chip ends up nearly full**: 5% of its logic and 4 of its 56 memory blocks are left,
    and the design loses some of its speed margin (still above 60 MHz on every build tried).
 2. **The console is slower**, because it goes through the debug chip's serial port.
 3. **Nothing has run on a board yet.**
 
-The soft-core column is one of two PicoRV32 builds that were measured. Section 2 compares them.
+The soft-core column is the version that now builds (see the update above). Sections 1 to 9
+are the study as it was done, with the numbers measured then.
 
 ## 1. Which processor
 
@@ -260,15 +298,14 @@ nothing here changes it.
    serial port, plug in a mouse and type `km.move(10,0)`.
 2. **Decide the console.** Stay at 115,200 baud, try the debug chip at 230,400 or 460,800, or
    build the USB serial port and give up the debug registers for it.
-3. **Restart a stopped processor.** Today a stopped processor is made harmless (section 5) but
-   stays stopped until the chip is reloaded.
+3. **Restart a stopped processor.** Done since the study: see the update at the top.
 4. **Decide what replaces the display**, and remove the console commands that no longer mean
    anything.
 5. **Move the project's end-to-end tests** over to the new registers, and run the whole-system
    simulation with them.
 6. **Repeat the project's twelve-seed timing sweep** with the pinned toolchain, and settle on
    one of the two PicoRV32 builds.
-7. **Include PicoRV32 properly.** It is one file under a permissive licence, downloaded and
-   read line by line for this study but not added to the repository.
+7. **Include PicoRV32 properly.** Done since the study: it is in the repository, unchanged,
+   with its licence and checksum.
 
 Details, file by file, are in [SOFTCORE-technical.md](SOFTCORE-technical.md).

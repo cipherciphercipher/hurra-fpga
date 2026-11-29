@@ -21,6 +21,38 @@ there are axis locks, and the console speaks to the MAKCU Python client in a for
 tests and by place-and-route with a toolchain other than the project's pinned one. Read the
 report before flashing anything built from this branch.
 
+## Cynthion alone: the soft-core build
+
+This branch can also be built with no controller board at all. A small RISC-V processor
+(PicoRV32) inside the Cynthion's own FPGA runs the same controller firmware, and the SPI link
+and its wiring are gone. [SOFTCORE.md](SOFTCORE.md) has the measurements and what is lost.
+
+```
+HID device ──> TARGET-A  [ Cynthion r1.4 ]  AUX ──> PC
+                            CONTROL ──> host running KMBox/MAKCU tooling (also power and apollo)
+```
+
+Build it with `LUNA_PLATFORM=cynthion.gateware.platform:CynthionPlatformRev1D4 make softcore`.
+That needs the zig compiler for the firmware (`pip install ziglang`) on top of the usual FPGA
+tools. The `km.*` console is then the serial port the Cynthion's debug chip shows on CONTROL,
+at 115,200 baud. The MAKCU Python client asks for 4 Mbaud when it connects, which that port
+cannot do, so use tooling that stays at 115,200.
+
+For that client there is a second console: add `HURRA_SOFTCORE_CONSOLE=usb
+HURRA_SOFTCORE_DEBUG=none` in front of `make softcore`. The FPGA is then a USB serial port
+itself on CONTROL, as the controller board's console was, and the baud rate a host sets does
+not matter. It leaves out the JTAG debug registers to fit, and it holds the CONTROL connector
+until the board's PROGRAM button hands it back to the debug chip (which is how to reach
+`apollo` again).
+
+**This build has never been loaded onto a board.** It fits (95% of the FPGA) and meets timing
+in trial builds, and the firmware runs on the simulated processor: a typed `km.move` reaches
+the PC side, a crashed processor is restarted, and with the processor stopped the device's
+reports pass through untouched. Do not read the JTAG debug registers while the console is in
+use: on the board they share two wires.
+
+The rest of this page describes the two-board build, which is still the default.
+
 ## Hardware
 
 You need a Cynthion r1.4 and a USB HID device that runs at Full or High Speed (check it
